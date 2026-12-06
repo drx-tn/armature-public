@@ -1,0 +1,465 @@
+# ==============================================================================
+# ARMATURE V0.1 — PIPELINE D'AUDIT AUTOMATISÉ DE SMART CONTRACTS
+# Fichier : armature-public/audit-worker/semgrep-rules.yml
+# ==============================================================================
+# STANDARD DE DOCUMENTATION POUR UN NOVICE :
+# Ce fichier contient 22 règles d'analyse statique Semgrep sur mesure pour
+# Solidity, conçues spécifiquement pour la DeFi (y compris les vulnérabilités
+# 2025–2026) et exécutées gratuitement sur les runners 4-vCPU ("audit_runner.go")
+# AVANT d'appeler Gemini.
+#
+# POURQUOI UTILISER SEMGREP EN COMPLÉMENT D'ADERYN, SLITHER ET GEMINI ?
+#   - Slither a besoin que le projet compile entièrement (parfois bloqué par
+#     des dépendances exotiques ou un remapping manquant).
+#   - Semgrep analyse directement l'AST des fichiers ".sol" en quelques
+#     secondes, même si "forge build" échoue.
+#   - Ses détections servent de « signaux forts » qui placent les fichiers
+#     concernés en Rang 0 et orientent l'audit Multi-Passes de Gemini
+#     ("gemini-4-hydrogen") afin qu'il vérifie le contexte réel et élimine
+#     les faux positifs.
+#
+# LES 22 RÈGLES CIBLÉES DEFI :
+#    1. armature-tx-origin-auth                 : Authentification via tx.origin
+#    2. armature-unchecked-low-level-call       : .call/.delegatecall/.staticcall sans retour vérifié
+#    3. armature-delegatecall-usage             : Utilisation critique de delegatecall
+#    4. armature-chainlink-stale-price          : Oracle Chainlink latestRoundData() à auditer
+#    5. armature-erc20-raw-transfer             : transfer/transferFrom bruts sans SafeERC20
+#    6. armature-ecrecover-zero-address         : ecrecover() sans vérification != address(0)
+#    7. armature-arbitrary-eth-send             : Envoi d'ETH via .call{value:...}
+#    8. armature-selfdestruct-usage             : Utilisation de selfdestruct (EIP-6780)
+#    9. armature-erc4626-balanceof-donation     : totalAssets() basé sur balanceOf(address(this))
+#   10. armature-abi-encodepacked-collision     : keccak256(abi.encodePacked(...)) (collision de hash)
+#   11. armature-erc20-raw-approve              : approve() brut (course & revert USDT non-zéro)
+#   12. armature-msg-value-in-loop              : Réutilisation de msg.value dans une boucle
+#   13. armature-extcodesize-eoa-check          : Détection EOA via extcodesize / code.length
+#   14. armature-eip7702-tx-origin-eoa-check    : Invariant tx.origin == msg.sender cassé par EIP-7702
+#   15. armature-spot-price-oracle-manipulation : Lecture prix spot Uniswap getReserves()/slot0()
+#   16. armature-zero-slippage-swap             : Swap avec protection de slippage à zéro
+#   17. armature-unsafe-downcast                : Troncature silencieuse uint128/uint96/int256
+#   18. armature-division-before-multiplication : Perte de précision (a / b) * c
+#   19. armature-unprotected-initialize         : Fonction initialize() à vérifier contre la ré-init
+#   20. armature-swap-block-timestamp-deadline  : Deadline fixée à block.timestamp (inefficace MEV)
+#   21. armature-l2-block-number-time           : Utilisation de block.number pour le temps sur L2
+#   22. armature-crosschain-receiver-auth       : Récepteur LayerZero/CCIP à auditer (srcEid/sender)
+# ==============================================================================
+
+rules:
+  # ----------------------------------------------------------------------------
+  # RÈGLE 1 : Authentification basée sur tx.origin (risque de phishing on-chain)
+  # ----------------------------------------------------------------------------
+  - id: armature-tx-origin-auth
+    languages: [solidity]
+    severity: ERROR
+    message: >-
+      Authorization relies on tx.origin instead of msg.sender, allowing a
+      malicious intermediary contract to impersonate the user.
+    patterns:
+      - pattern-either:
+          - pattern: require(tx.origin == $ADDR, ...);
+          - pattern: require($ADDR == tx.origin, ...);
+          - pattern: if (tx.origin != $ADDR) ...
+          - pattern: if ($ADDR != tx.origin) ...
+    metadata:
+      category: security
+      cwe: "CWE-477"
+      confidence: HIGH
+
+  # ----------------------------------------------------------------------------
+  # RÈGLE 2 : Appel bas niveau .call() dont la valeur de retour n'est pas vérifiée
+  # ----------------------------------------------------------------------------
+  - id: armature-unchecked-low-level-call
+    languages: [solidity]
+    severity: ERROR
+    message: >-
+      Low-level call/delegatecall/staticcall return value is ignored. A silent
+      failure can corrupt accounting or leave funds locked.
+    pattern-either:
+      - pattern: $TARGET.call{...}(...);
+      - pattern: $TARGET.call(...);
+      - pattern: $TARGET.delegatecall(...);
+      - pattern: $TARGET.staticcall(...);
+    metadata:
+      category: security
+      cwe: "CWE-252"
+      confidence: MEDIUM
+
+  # ----------------------------------------------------------------------------
+  # RÈGLE 3 : Utilisation de delegatecall (collision de storage / cible arbitraire)
+  # ----------------------------------------------------------------------------
+  - id: armature-delegatecall-usage
+    languages: [solidity]
+    severity: WARNING
+    message: >-
+      delegatecall detected. Verify strict target whitelisting, access control,
+      storage layout compatibility, and msg.value reuse inside loops.
+    pattern-either:
+      - pattern: $TARGET.delegatecall(...)
+      - pattern: $TARGET.delegatecall{...}(...)
+    metadata:
+      category: security
+      cwe: "CWE-829"
+      confidence: MEDIUM
+
+  # ----------------------------------------------------------------------------
+  # RÈGLE 4 : Lecture Chainlink latestRoundData() à auditer (prix <= 0, fraîcheur, L2)
+  # ----------------------------------------------------------------------------
+  - id: armature-chainlink-stale-price
+    languages: [solidity]
+    severity: WARNING
+    message: >-
+      Chainlink latestRoundData() call detected. Verify that answer > 0,
+      updatedAt is checked against a heartbeat staleness threshold, and L2
+      sequencer uptime is validated if deployed on Arbitrum/Optimism/Base.
+    pattern: $FEED.latestRoundData()
+    metadata:
+      category: security
+      cwe: "CWE-20"
+      confidence: MEDIUM
+
+  # ----------------------------------------------------------------------------
+  # RÈGLE 5 : transfer() / transferFrom() ERC-20 bruts (tokens non standards USDT)
+  # ----------------------------------------------------------------------------
+  - id: armature-erc20-raw-transfer
+    languages: [solidity]
+    severity: WARNING
+    message: >-
+      Direct ERC-20 transfer/transferFrom call without SafeERC20. Non-standard
+      tokens (e.g., USDT) do not return a boolean or silently return false.
+    pattern-either:
+      - pattern: $TOKEN.transfer($TO, $AMT)
+      - pattern: $TOKEN.transferFrom($FROM, $TO, $AMT)
+    metadata:
+      category: security
+      cwe: "CWE-252"
+      confidence: LOW
+
+  # ----------------------------------------------------------------------------
+  # RÈGLE 6 : ecrecover() sans vérification de l'adresse zéro ni de malléabilité
+  # ----------------------------------------------------------------------------
+  - id: armature-ecrecover-zero-address
+    languages: [solidity]
+    severity: ERROR
+    message: >-
+      Direct ecrecover() detected. Verify that the recovered signer is checked
+      against address(0), s <= secp256k1n/2 (malleability), and nonces/chainId
+      prevent replay attacks. Prefer OpenZeppelin ECDSA.recover().
+    pattern: ecrecover($HASH, $V, $R, $S)
+    metadata:
+      category: security
+      cwe: "CWE-347"
+      confidence: MEDIUM
+
+  # ----------------------------------------------------------------------------
+  # RÈGLE 7 : Envoi d'ETH par .call{value: ...} (réentrance & push-payment DoS)
+  # ----------------------------------------------------------------------------
+  - id: armature-arbitrary-eth-send
+    languages: [solidity]
+    severity: WARNING
+    message: >-
+      ETH transfer via .call{value: ...} detected. Verify Checks-Effects-Interactions
+      order (reentrancy), access control on recipient/amount, and pull-over-push
+      pattern to prevent revert DoS.
+    pattern: $RECIPIENT.call{value: $AMOUNT}(...)
+    metadata:
+      category: security
+      cwe: "CWE-841"
+      confidence: MEDIUM
+
+  # ----------------------------------------------------------------------------
+  # RÈGLE 8 : Utilisation de selfdestruct (déprécié EIP-6780 / force-sending ETH)
+  # ----------------------------------------------------------------------------
+  - id: armature-selfdestruct-usage
+    languages: [solidity]
+    severity: ERROR
+    message: >-
+      selfdestruct() detected. Deprecated since Dencun (EIP-6780) and dangerous
+      for proxy implementations or access-controlled fund recovery.
+    pattern: selfdestruct($TARGET);
+    metadata:
+      category: security
+      cwe: "CWE-670"
+      confidence: HIGH
+
+  # ----------------------------------------------------------------------------
+  # RÈGLE 9 : ERC-4626 totalAssets() dépendant de balanceOf(address(this))
+  # ----------------------------------------------------------------------------
+  - id: armature-erc4626-balanceof-donation
+    languages: [solidity]
+    severity: WARNING
+    message: >-
+      Vault totalAssets() relies on balanceOf(address(this)). Verify protection
+      against ERC-4626 first-depositor inflation / direct token donation attacks
+      (virtual shares/offset, dead shares, or internal accounting).
+    patterns:
+      - pattern-inside: |
+          function totalAssets(...) ... {
+            ...
+          }
+      - pattern: $ASSET.balanceOf(address(this))
+    metadata:
+      category: security
+      cwe: "CWE-682"
+      confidence: MEDIUM
+
+  # ----------------------------------------------------------------------------
+  # RÈGLE 10 : Hash keccak256(abi.encodePacked(...)) (risque de collision)
+  # ----------------------------------------------------------------------------
+  - id: armature-abi-encodepacked-collision
+    languages: [solidity]
+    severity: WARNING
+    message: >-
+      keccak256(abi.encodePacked(...)) with multiple arguments can suffer hash
+      collisions if two or more arguments are dynamic types (string, bytes, arrays).
+      Use abi.encode(...) for signature digests, Merkle leaves, and storage keys.
+    pattern: keccak256(abi.encodePacked($A, $B, ...))
+    metadata:
+      category: security
+      cwe: "CWE-328"
+      confidence: MEDIUM
+
+  # ----------------------------------------------------------------------------
+  # RÈGLE 11 : approve() ERC-20 brut (revert USDT sur allowance non nulle)
+  # ----------------------------------------------------------------------------
+  - id: armature-erc20-raw-approve
+    languages: [solidity]
+    severity: WARNING
+    message: >-
+      Direct ERC-20 approve() detected. Non-standard tokens like USDT revert when
+      changing a non-zero allowance to another non-zero value. Prefer forceApprove().
+    pattern: $TOKEN.approve($SPENDER, $AMT)
+    metadata:
+      category: security
+      cwe: "CWE-252"
+      confidence: LOW
+
+  # ----------------------------------------------------------------------------
+  # RÈGLE 12 : Réutilisation de msg.value dans une boucle (multicall / batch)
+  # ----------------------------------------------------------------------------
+  - id: armature-msg-value-in-loop
+    languages: [solidity]
+    severity: ERROR
+    message: >-
+      msg.value is referenced inside a loop. An attacker can credit the same
+      ETH deposit multiple times across loop iterations (batch / multicall exploit).
+    patterns:
+      - pattern-either:
+          - pattern-inside: |
+              for (...; ...; ...) {
+                ...
+              }
+          - pattern-inside: |
+              while (...) {
+                ...
+              }
+      - pattern: msg.value
+    metadata:
+      category: security
+      cwe: "CWE-841"
+      confidence: HIGH
+
+  # ----------------------------------------------------------------------------
+  # RÈGLE 13 : Contrôle EOA via extcodesize / code.length (contournable)
+  # ----------------------------------------------------------------------------
+  - id: armature-extcodesize-eoa-check
+    languages: [solidity]
+    severity: WARNING
+    message: >-
+      EOA check via extcodesize or code.length can be bypassed during contract
+      construction and is invalidated by EIP-7702 delegated EOAs. Do not rely on
+      it for reentrancy or flash-loan protection.
+    pattern-either:
+      - pattern: $ADDR.code.length == 0
+      - pattern: $ADDR.code.length > 0
+      - pattern: extcodesize($ADDR)
+    metadata:
+      category: security
+      cwe: "CWE-693"
+      confidence: MEDIUM
+
+  # ----------------------------------------------------------------------------
+  # RÈGLE 14 : Garde EOA tx.origin == msg.sender cassée par EIP-7702 (Pectra)
+  # ----------------------------------------------------------------------------
+  - id: armature-eip7702-tx-origin-eoa-check
+    languages: [solidity]
+    severity: WARNING
+    message: >-
+      EIP-7702 allows an EOA to delegate code execution while keeping
+      tx.origin == msg.sender true. Verify that this check is not relied upon to
+      prevent flash-loan, multicall, or reentrancy attacks.
+    pattern-either:
+      - pattern: tx.origin == msg.sender
+      - pattern: msg.sender == tx.origin
+      - pattern: tx.origin != msg.sender
+      - pattern: msg.sender != tx.origin
+    metadata:
+      category: security
+      cwe: "CWE-693"
+      confidence: MEDIUM
+
+  # ----------------------------------------------------------------------------
+  # RÈGLE 15 : Lecture de prix spot manipulable par flash-loan (getReserves/slot0)
+  # ----------------------------------------------------------------------------
+  - id: armature-spot-price-oracle-manipulation
+    languages: [solidity]
+    severity: WARNING
+    message: >-
+      Spot AMM state (getReserves / slot0) read detected. If used for pricing,
+      collateral valuation, or liquidation, it can be manipulated atomically via
+      flash loans. Verify TWAP or external oracle usage.
+    pattern-either:
+      - pattern: $PAIR.getReserves()
+      - pattern: $POOL.slot0()
+    metadata:
+      category: security
+      cwe: "CWE-20"
+      confidence: MEDIUM
+
+  # ----------------------------------------------------------------------------
+  # RÈGLE 16 : Swap sans protection de slippage (amountOutMin == 0)
+  # ----------------------------------------------------------------------------
+  - id: armature-zero-slippage-swap
+    languages: [solidity]
+    severity: ERROR
+    message: >-
+      Zero minimum output (slippage = 0) passed to a swap/router call, exposing
+      protocol or user funds to 100% sandwich MEV extraction.
+    pattern-either:
+      - pattern: $ROUTER.swapExactTokensForTokens($AMT, 0, ...)
+      - pattern: $ROUTER.swapExactETHForTokens(0, ...)
+      - pattern: $ROUTER.swapExactTokensForETH($AMT, 0, ...)
+      - pattern: "amountOutMinimum: 0"
+    metadata:
+      category: security
+      cwe: "CWE-682"
+      confidence: HIGH
+
+  # ----------------------------------------------------------------------------
+  # RÈGLE 17 : Conversion de type étroite sans SafeCast (troncature silencieuse)
+  # ----------------------------------------------------------------------------
+  - id: armature-unsafe-downcast
+    languages: [solidity]
+    severity: WARNING
+    message: >-
+      Narrowing integer cast detected without SafeCast. Values exceeding the
+      target bit width silently wrap around (even in Solidity >=0.8), corrupting
+      balances, timestamps, or debt accounting.
+    pattern-either:
+      - pattern: uint128($X)
+      - pattern: uint96($X)
+      - pattern: uint64($X)
+      - pattern: int256($X)
+    metadata:
+      category: security
+      cwe: "CWE-197"
+      confidence: LOW
+
+  # ----------------------------------------------------------------------------
+  # RÈGLE 18 : Division avant multiplication (perte de précision / arrondi à 0)
+  # ----------------------------------------------------------------------------
+  - id: armature-division-before-multiplication
+    languages: [solidity]
+    severity: WARNING
+    message: >-
+      Division performed before multiplication can cause severe precision loss
+      or truncation to zero in share/fee/interest calculations.
+    pattern: ($A / $B) * $C
+    metadata:
+      category: security
+      cwe: "CWE-682"
+      confidence: MEDIUM
+
+  # ----------------------------------------------------------------------------
+  # RÈGLE 19 : Fonction initialize() potentiellement exposée ou ré-initialisable
+  # ----------------------------------------------------------------------------
+  - id: armature-unprotected-initialize
+    languages: [solidity]
+    severity: ERROR
+    message: >-
+      External/public initialize() function without an explicit initializer
+      modifier detected. Verify access control, re-initialization protection,
+      and _disableInitializers() in the implementation constructor.
+    patterns:
+      - pattern: |
+          function initialize(...) ... {
+            ...
+          }
+      - pattern-not: |
+          function initialize(...) ... initializer ... {
+            ...
+          }
+      - pattern-not: |
+          function initialize(...) ... reinitializer(...) ... {
+            ...
+          }
+    metadata:
+      category: security
+      cwe: "CWE-284"
+      confidence: MEDIUM
+
+  # ----------------------------------------------------------------------------
+  # RÈGLE 20 : Deadline de swap fixée à block.timestamp (protection MEV nulle)
+  # ----------------------------------------------------------------------------
+  - id: armature-swap-block-timestamp-deadline
+    languages: [solidity]
+    severity: WARNING
+    message: >-
+      Setting swap deadline to block.timestamp provides no transaction expiration
+      protection: validators/searchers can hold and execute the transaction at an
+      unfavorable future price.
+    pattern-either:
+      - pattern: "deadline: block.timestamp"
+      - pattern: $ROUTER.swapExactTokensForTokens($A, $B, $C, $D, block.timestamp)
+    metadata:
+      category: security
+      cwe: "CWE-613"
+      confidence: MEDIUM
+
+  # ----------------------------------------------------------------------------
+  # RÈGLE 21 : Hypothèse de temps basée sur block.number (cassée sur L2)
+  # ----------------------------------------------------------------------------
+  - id: armature-l2-block-number-time
+    languages: [solidity]
+    severity: WARNING
+    message: >-
+      Arithmetic on block.number detected. On L2 rollups (Arbitrum, Optimism,
+      Base, zkSync), block production cadence differs drastically from L1 (~12s)
+      and can break timelocks, vesting, or interest accrual.
+    pattern-either:
+      - pattern: block.number + $X
+      - pattern: block.number - $X
+    metadata:
+      category: security
+      cwe: "CWE-682"
+      confidence: LOW
+
+  # ----------------------------------------------------------------------------
+  # RÈGLE 22 : Récepteur cross-chain (LayerZero / CCIP) à auditer strictement
+  # ----------------------------------------------------------------------------
+  - id: armature-crosschain-receiver-auth
+    languages: [solidity]
+    severity: ERROR
+    message: >-
+      Cross-chain message entrypoint detected. Verify strict caller check
+      (endpoint/router), trusted source chain/EID + source sender validation,
+      replay protection, and safe handling of untrusted payload / gas griefing.
+    pattern-either:
+      - pattern: |
+          function lzReceive(...) ... {
+            ...
+          }
+      - pattern: |
+          function lzCompose(...) ... {
+            ...
+          }
+      - pattern: |
+          function _ccipReceive(...) ... {
+            ...
+          }
+      - pattern: |
+          function ccipReceive(...) ... {
+            ...
+          }
+    metadata:
+      category: security
+      cwe: "CWE-345"
+      confidence: HIGH

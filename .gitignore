@@ -1,0 +1,64 @@
+# ==============================================================================
+# ARMATURE V0.1 — PIPELINE D'AUDIT AUTOMATISÉ DE SMART CONTRACTS
+# Fichier : armature-public/.gitignore
+# ==============================================================================
+# STANDARD DE DOCUMENTATION POUR UN NOVICE :
+# Ce fichier protège votre dépôt PUBLIC ("armature-public"), qui est visible
+# par n'importe qui sur Internet afin de bénéficier des runners 4-vCPU gratuits
+# et illimités de GitHub Actions.
+#
+# RÈGLE DE SÉCURITÉ ABSOLUE :
+# Aucun secret (.env, clé API, token, rapport confidentiel) ni aucun code source
+# cloné temporairement lors d'un test local ne doit JAMAIS être commité dans ce
+# dépôt public. Tous les secrets réels (VPS_API_URL, GITHUB_WEBHOOK_SECRET,
+# GEMINI_API_KEY, ETHERSCAN_API_KEY) sont injectés exclusivement par GitHub
+# Actions depuis "Settings -> Secrets and variables -> Actions".
+# ==============================================================================
+
+# ------------------------------------------------------------------------------
+# 1. SECRETS & FICHIERS D'ENVIRONNEMENT (BLOCAGE STRICT)
+# ------------------------------------------------------------------------------
+.env
+.env.*
+*.env
+*.pem
+*.key
+*.crt
+secrets/
+reports/
+
+# ------------------------------------------------------------------------------
+# 2. BINAIRES COMPILÉS, ARTEFACTS GO & SORTIES D'OUTILS D'AUDIT
+# ------------------------------------------------------------------------------
+audit-runner
+audit-worker/audit-runner
+*.exe
+*.out
+*.test
+bin/
+dist/
+slither-out.json
+semgrep-out.json
+aderyn-out.json
+foundry-out/
+cache/
+out/
+
+# ------------------------------------------------------------------------------
+# 3. DÉPÔTS CIBLES CLONÉS TEMPORAIREMENT & LOGS
+# ------------------------------------------------------------------------------
+workspace/
+tmp/
+logs/
+*.log
+*.tmp
+
+# ------------------------------------------------------------------------------
+# 4. FICHIERS SYSTÈME & ÉDITEURS DE CODE
+# ------------------------------------------------------------------------------
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo

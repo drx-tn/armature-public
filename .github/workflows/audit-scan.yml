@@ -1,0 +1,165 @@
+# ==============================================================================
+# ARMATURE V0.1 — PIPELINE D'AUDIT AUTOMATISÉ DE SMART CONTRACTS
+# Fichier : armature-public/.github/workflows/audit-scan.yml
+# ==============================================================================
+# STANDARD DE DOCUMENTATION POUR UN NOVICE :
+# Ce workflow GitHub Actions tourne dans votre dépôt PUBLIC ("armature-public")
+# afin de bénéficier gratuitement des serveurs 4-vCPU de GitHub Actions sans
+# jamais surcharger la RAM (1 Go) de votre serveur OVH VPS-1.
+#
+# ARCHITECTURE SÉQUENTIELLE ANTI-HTTP 429 ("worker-1") :
+#   - Ce workflow n'exécute volontairement qu'UN SEUL worker à la fois
+#     ("concurrency: group: armature-audit-worker", "cancel-in-progress: false")
+#     et traite 1 cible par exécution ("MAX_TARGETS: 1").
+#   - Pourquoi ? Pour ne jamais déclencher en rafale les limites de requêtes
+#     par minute (HTTP 429) de l'API Gemini, tout en vidant la file d'attente
+#     de manière continue et fiable (déclenchement toutes les 15 min par le
+#     Veilleur "watcher.go" du VPS-1 + filet de sécurité cron toutes les 4h).
+#
+# OUTILS INSTALLÉS SUR LE RUNNER 4-VCPU (ISOLATION D'UID "SANDBOX_USER=nobody") :
+#   1. Go 1.27.4           : compile "audit-worker/audit_runner.go" (< 2s).
+#   2. Foundry (stable)    : fuzzing hors-ligne des invariants ("forge test --offline").
+#   3. Semgrep             : applique les 22 règles DeFi de "semgrep-rules.yml".
+#   4. Aderyn (Cyfrin)     : analyseur AST Rust ultra-rapide (installation résiliente).
+#   5. Slither + solc      : analyse statique Solidity multi-versions (0.8.19
+#                            à 0.8.30 installées de manière résiliente) avec
+#                            sélection auto selon le pragma ("SOLC_VERSION").
+#   6. Audit Multi-Passes  : Gemini 4 Hydrogen lit README.md/scope.txt, cartographie
+#                            les invariants & flux cross-contract (Passe 1) puis
+#                            recherche les failles critiques/élevées (Passe 2).
+#
+# SECRETS REQUIS DANS "armature-public" (Settings -> Secrets -> Actions) :
+#   - VPS_API_URL           : ex. https://armature.drx.tn
+#   - GITHUB_WEBHOOK_SECRET : même clé HMAC que dans /etc/armature/armature.env
+#   - GEMINI_API_KEY        : clé API Google AI Studio (Gemini)
+#   - ETHERSCAN_API_KEY     : clé API Etherscan V2 (pour les cibles on-chain)
+# ==============================================================================
+
+name: Armature Audit Worker (4-vCPU)
+
+on:
+  workflow_dispatch:
+    inputs:
+      batch_uid:
+        description: "Identifiant unique du lot transmis par le VPS-1 (optionnel)"
+        required: false
+        default: ""
+        type: string
+  schedule:
+    # Filet de sécurité automatique toutes les 4 heures si le Veilleur VPS est inactif
+    - cron: "15 */4 * * *"
+
+# Permissions minimales strictes (le dépôt public n'a besoin que de lecture)
+permissions:
+  contents: read
+
+# Exécution strictement séquentielle : 1 seul worker actif à la fois (anti-429)
+concurrency:
+  group: armature-audit-worker
+  cancel-in-progress: false
+
+jobs:
+  run-audit-worker:
+    name: Worker Séquentiel (worker-1)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      # ------------------------------------------------------------------------
+      # ÉTAPE 1 : RÉCUPÉRATION DU CODE DU WORKER PUBLIC
+      # ------------------------------------------------------------------------
+      - name: Checkout armature-public
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      # ------------------------------------------------------------------------
+      # ÉTAPE 2 : INSTALLATION DE GO 1.27.4 & FOUNDRY (FORGE)
+      # ------------------------------------------------------------------------
+      - name: Setup Go 1.27.4
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.4"
+          cache: false
+
+      - name: Install Foundry (forge)
+        uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: stable
+
+      # ------------------------------------------------------------------------
+      # ÉTAPE 3 : INSTALLATION DES OUTILS D'ANALYSE STATIQUE (SEMGREP, SLITHER, SOLC)
+      # ------------------------------------------------------------------------
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Semgrep, Aderyn, Slither & multi-version solc
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          python3 -m pip install --quiet --upgrade pip
+          python3 -m pip install --quiet semgrep slither-analyzer solc-select
+
+          # Installation résiliente d'Aderyn (analyseur AST Rust de Cyfrin).
+          # Utilise GITHUB_TOKEN pour éviter tout HTTP 403 rate-limit sur les IP
+          # partagées des runners GitHub Actions ; le "|| true" garantit que le
+          # workflow ne casse jamais si le nom d'archive d'une release évolue.
+          (
+            ADERYN_URL=$(curl -fsSL \
+              -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/Cyfrin/aderyn/releases/latest" \
+              | python3 -c 'import sys, json; data = json.load(sys.stdin); print(next((a["browser_download_url"] for a in data.get("assets", []) if "x86_64-unknown-linux-gnu.tar.xz" in a.get("name", "")), ""))' 2>/dev/null || true)
+            if [ -n "${ADERYN_URL}" ]; then
+              curl -fsSL "${ADERYN_URL}" -o /tmp/aderyn.tar.xz
+              mkdir -p /tmp/aderyn-extract
+              tar -xJf /tmp/aderyn.tar.xz -C /tmp/aderyn-extract
+              ADERYN_BIN=$(find /tmp/aderyn-extract -type f -name aderyn | head -n 1)
+              if [ -n "${ADERYN_BIN}" ]; then
+                sudo install -m 0755 "${ADERYN_BIN}" /usr/local/bin/aderyn
+              fi
+              rm -rf /tmp/aderyn.tar.xz /tmp/aderyn-extract
+            fi
+          ) || true
+
+          # Installation résiliente des versions Solidity courantes (0.8.19 à 0.8.30).
+          # Le "|| true" garantit que le workflow n'échoue jamais si une version
+          # mineure n'est pas disponible sur le miroir solc-select.
+          for ver in 0.8.19 0.8.20 0.8.21 0.8.23 0.8.24 0.8.25 0.8.26 0.8.28 0.8.30; do
+            solc-select install "${ver}" >/dev/null 2>&1 || true
+          done
+          solc-select use 0.8.28 >/dev/null 2>&1 || solc-select use 0.8.24 >/dev/null 2>&1 || true
+
+          # Rend les binaires Foundry / Python / solc-select lisibles par "nobody"
+          # pour permettre l'isolation d'UID des outils exécutés sur du code tiers.
+          chmod a+rx "${HOME}" || true
+          chmod -R a+rX "${HOME}/.foundry" "${HOME}/.solc-select" "${GITHUB_WORKSPACE}/audit-worker" 2>/dev/null || true
+
+          echo "✅ Versions outils prêtes :"
+          go version
+          forge --version
+          semgrep --version
+          aderyn --version || echo "ℹ️ Aderyn non disponible sur ce run (ignoré sans erreur)."
+          slither --version
+          solc --version || true
+
+      # ------------------------------------------------------------------------
+      # ÉTAPE 4 : COMPILATION ET EXÉCUTION DU WORKER GO (ZÉRO DÉPENDANCE)
+      # ------------------------------------------------------------------------
+      - name: Build and run audit_runner.go
+        working-directory: audit-worker
+        env:
+          VPS_API_URL: ${{ secrets.VPS_API_URL }}
+          GITHUB_WEBHOOK_SECRET: ${{ secrets.GITHUB_WEBHOOK_SECRET }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          ETHERSCAN_API_KEY: ${{ secrets.ETHERSCAN_API_KEY }}
+          BATCH_UID: ${{ inputs.batch_uid || format('cron-{0}', github.run_id) }}
+          WORKER_ID: "worker-1"
+          MAX_TARGETS: "1"
+          SANDBOX_USER: "nobody"
+          SEMGREP_RULES_PATH: "${{ github.workspace }}/audit-worker/semgrep-rules.yml"
+        run: |
+          CGO_ENABLED=0 go build -trimpath -o /tmp/audit-runner .
+          /tmp/audit-runner
