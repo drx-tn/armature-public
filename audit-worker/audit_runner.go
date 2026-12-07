@@ -496,7 +496,7 @@ func signedPostJSON(ctx context.Context, client *http.Client, endpoint, secret s
 
 // sanitizedChildEnv construit un tableau d'environnement minimal pour les
 // sous-processus exécutés sur du code tiers non fiable. Aucun secret
-// (GEMINI_API_KEY, GITHUB_WEBHOOK_SECRET, ETHERSCAN_API_KEY, VPS_API_URL)
+// (GEMINI_API_KEY, WORKER_WEBHOOK_SECRET, ETHERSCAN_API_KEY, VPS_API_URL)
 // n'est jamais exposé aux outils d'analyse.
 func sanitizedChildEnv(extraEnv ...string) []string {
 	envMap := make(map[string]string, len(allowedChildEnvKeys)+6+len(extraEnv))
@@ -2524,9 +2524,15 @@ func loadWorkerConfig() WorkerConfig {
 		thinkingLevel = defaultWorkerThinkingLevel
 	}
 
+	webhookSecret := strings.TrimSpace(os.Getenv("WORKER_WEBHOOK_SECRET"))
+	if webhookSecret == "" {
+		// Rétrocompatibilité si l'ancien nom de variable est encore utilisé localement
+		webhookSecret = strings.TrimSpace(os.Getenv("GITHUB_WEBHOOK_SECRET"))
+	}
+
 	return WorkerConfig{
 		VPSAPIURL:        strings.TrimRight(strings.TrimSpace(os.Getenv("VPS_API_URL")), "/"),
-		WebhookSecret:    strings.TrimSpace(os.Getenv("GITHUB_WEBHOOK_SECRET")),
+		WebhookSecret:    webhookSecret,
 		GeminiAPIKey:     strings.TrimSpace(os.Getenv("GEMINI_API_KEY")),
 		EtherscanAPIKey:  strings.TrimSpace(os.Getenv("ETHERSCAN_API_KEY")),
 		BatchUID:         batchUID,
@@ -2652,7 +2658,7 @@ func auditSingleTarget(ctx context.Context, client *http.Client, cfg WorkerConfi
 func main() {
 	cfg := loadWorkerConfig()
 	if cfg.VPSAPIURL == "" || cfg.WebhookSecret == "" {
-		log.Fatal("❌ VPS_API_URL et GITHUB_WEBHOOK_SECRET sont obligatoires.")
+		log.Fatal("❌ VPS_API_URL et WORKER_WEBHOOK_SECRET sont obligatoires.")
 	}
 
 	// Timeout global (20 min < timeout-minutes: 25 du runner) afin de toujours

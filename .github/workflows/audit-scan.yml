@@ -30,7 +30,8 @@
 #
 # SECRETS REQUIS DANS "armature-public" (Settings -> Secrets -> Actions) :
 #   - VPS_API_URL           : ex. https://armature.drx.tn
-#   - GITHUB_WEBHOOK_SECRET : même clé HMAC que dans /etc/armature/armature.env
+#   - WORKER_WEBHOOK_SECRET : même clé HMAC que dans /etc/armature/armature.env
+#                             (GitHub interdit les noms de secrets débutant par GITHUB_)
 #   - GEMINI_API_KEY        : clé API Google AI Studio (Gemini)
 #   - ETHERSCAN_API_KEY     : clé API Etherscan V2 (pour les cibles on-chain)
 # ==============================================================================
@@ -152,7 +153,7 @@ jobs:
         working-directory: audit-worker
         env:
           VPS_API_URL: ${{ secrets.VPS_API_URL }}
-          GITHUB_WEBHOOK_SECRET: ${{ secrets.GITHUB_WEBHOOK_SECRET }}
+          WORKER_WEBHOOK_SECRET: ${{ secrets.WORKER_WEBHOOK_SECRET }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           ETHERSCAN_API_KEY: ${{ secrets.ETHERSCAN_API_KEY }}
           BATCH_UID: ${{ inputs.batch_uid || format('cron-{0}', github.run_id) }}

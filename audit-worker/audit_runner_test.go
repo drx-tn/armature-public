@@ -128,7 +128,7 @@ contract Vault {
 // Foundry ("FOUNDRY_FFI=false", "FOUNDRY_FS_PERMISSIONS=[]") est actif.
 func TestSanitizedChildEnvBlocksSecretsAndFS(t *testing.T) {
 	t.Setenv("GEMINI_API_KEY", "secret-gemini-123")
-	t.Setenv("GITHUB_WEBHOOK_SECRET", "secret-hmac-456")
+	t.Setenv("WORKER_WEBHOOK_SECRET", "secret-hmac-456")
 	t.Setenv("ETHERSCAN_API_KEY", "secret-eth-789")
 
 	env := sanitizedChildEnv()
