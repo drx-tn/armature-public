@@ -33,22 +33,24 @@
 //        version "solc" via le pragma ("SOLC_VERSION"), mode "foundry" si
 //        "foundry.toml" existe ou mode "solc" ciblant directement les fichiers
 //        ".sol" métier (bloque toute exécution JS Hardhat/Truffle).
-//      - Foundry : "forge test --offline" avec FOUNDRY_FFI=false et
-//        FOUNDRY_FS_PERMISSIONS=[] (bloque tout accès réseau ou lecture disque).
+//      - Foundry : "forge test --offline --use <solc>" avec FOUNDRY_FFI=false,
+//        FOUNDRY_FS_PERMISSIONS=[], NO_COLOR=1/CLICOLOR=0 et nettoyage ANSI
+//        (bloque tout accès réseau/disque et garde des signaux compacts).
 //   4. AUDIT COGNITIF MULTI-PASSES GEMINI 4 ("gemini-4-hydrogen", 1M tokens) :
 //      - Collecte la documentation officielle ("README.md", "SCOPE.md",
 //        "scope.txt", jusqu'à 24 000 caractères) ainsi que jusqu'à 280 000
 //        caractères de Solidity in-scope (tri sur 3 rangs : modifiés/signalés >
-//        contrats métier locaux > interfaces/@dépendances).
+//        contrats métier locaux > vraies interfaces vérifiées par contenu/@dépendances).
 //      - Passe 1 (Cartographie Invariants & Cross-Contract) : activée sur les
 //        cibles prioritaires (concours = 100, First-Mover = 98, commits/upgrades
 //        = 95) ou avec diff Git ; extrait les invariants financiers, hypothèses
-//        de confiance, appels inter-contrats et Known Issues du README.
+//        de confiance, règles Out-of-Scope et Known Issues du README.
 //      - Passe 2 (Chasse aux failles critiques/élevées) : injecte les motifs
 //        Positive RAG, les signaux Semgrep/Aderyn/Slither/Foundry, le README et
 //        la carte d'invariants de la Passe 1 (thinkingLevel élevé à HIGH sur
 //        les cibles prioritaires >= 95), avec schéma JSON natif, filtrage des
-//        blocs "thought: true", repli HTTP 400 et retries auto 429/5xx.
+//        blocs "thought: true", repli HTTP 400, retries 5xx/RPM et arrêt
+//        immédiat sur HTTP 429 de quota compte/facturation épuisé.
 //      - Pour chaque faille détectée, extrait un extrait verbatim enrichi
 //        ("extractSolidityCodeSnippet", jusqu'à 5,5 Ko : variables d'état +
 //        modificateurs + corps complet de la fonction) afin que le Sidecar et
@@ -117,8 +119,12 @@ const (
 )
 
 var (
-	pragmaSolcVersionRegex = regexp.MustCompile(`pragma\s+solidity\s+[^;]*?(0\.\d+\.\d+)`)
-	installedSolcVerRegex  = regexp.MustCompile(`0\.\d+\.\d+`)
+	errGeminiQuotaExhausted = errors.New("quota de compte/facturation Gemini épuisé")
+	pragmaSolcVersionRegex  = regexp.MustCompile(`pragma\s+solidity\s+[^;]*?(0\.\d+\.\d+)`)
+	installedSolcVerRegex   = regexp.MustCompile(`0\.\d+\.\d+`)
+	ansiEscapeRegex         = regexp.MustCompile(`\x1b\[[0-9;]*[a-zA-Z]`)
+	solContractDeclRegex    = regexp.MustCompile(`(?m)^\s*(?:abstract\s+)?(?:contract|library)\s+[A-Za-z_][A-Za-z0-9_]*`)
+	solInterfaceDeclRegex   = regexp.MustCompile(`(?m)^\s*interface\s+[A-Za-z_][A-Za-z0-9_]*`)
 	// Pauses entre tentatives pour les requêtes Gemini (HTTP 429 & 5xx)
 	workerRetryBackoffs = []time.Duration{15 * time.Second, 30 * time.Second}
 
@@ -306,6 +312,7 @@ type WebhookPayload struct {
 	ResolvedBranch             string            `json:"resolved_branch,omitempty"`
 	ResolvedImplementationAddr string            `json:"resolved_implementation_addr,omitempty"`
 	ErrorMessage               string            `json:"error_message"`
+	QuotaExhausted             bool              `json:"quota_exhausted,omitempty"`
 	GeminiCallsUsed            int               `json:"gemini_calls_used"`
 	Findings                   []IncomingFinding `json:"findings"`
 }
@@ -518,6 +525,8 @@ func sanitizedChildEnv(extraEnv ...string) []string {
 	setKV("FOUNDRY_FS_PERMISSIONS", "[]")
 	setKV("SEMGREP_SEND_METRICS", "off")
 	setKV("PYTHONUTF8", "1")
+	setKV("NO_COLOR", "1")
+	setKV("CLICOLOR", "0")
 	for _, kv := range extraEnv {
 		if idx := strings.IndexByte(kv, '='); idx > 0 {
 			setKV(kv[:idx], kv[idx+1:])
@@ -924,6 +933,8 @@ func cloneGitHubTarget(ctx context.Context, workspace string, t BatchTargetItem)
 	return commitSHA, resolvedBranch, gitDiff, changedFiles, nil
 }
 
+// etherscanSourceEntry modélise un élément de la réponse JSON "getsourcecode"
+// renvoyée par l'API Etherscan V2 (code source, nom du contrat et infos proxy).
 type etherscanSourceEntry struct {
 	SourceCode     string `json:"SourceCode"`
 	ContractName   string `json:"ContractName"`
@@ -1172,20 +1183,48 @@ func isExcludedSolidityPath(relPath string) bool {
 	return false
 }
 
-// isInterfaceSolidityFile identifie les fichiers d'interfaces Solidity
-// ("/interfaces/", "/interface/" ou nom de fichier de la forme "I[A-Z]*.sol")
-// afin de les reléguer en fin de contexte derrière les vrais contrats métier.
-func isInterfaceSolidityFile(relPath string) bool {
+// isInterfaceSolidityFile identifie les fichiers d'interfaces Solidity afin de
+// les reléguer en Rang 2 derrière les contrats métier.
+//   - Tout fichier situé sous "/interface/" ou "/interfaces/" est classé interface.
+//   - Pour un fichier nommé "I[A-Z]*.sol" hors dossier d'interfaces, on inspecte
+//     les 4 premiers Ko du contenu réel (confiné dans "workspace") : s'il déclare
+//     un "contract" ou une "library" (ex. "IDOFactory.sol", "IUSDVault.sol"), il
+//     reste en Rang 1 ; il n'est classé interface que s'il déclare uniquement
+//     "interface ".
+func isInterfaceSolidityFile(workspace, relPath string) bool {
 	slash := filepath.ToSlash(relPath)
 	lower := "/" + strings.ToLower(slash)
 	if strings.Contains(lower, "/interfaces/") || strings.Contains(lower, "/interface/") {
 		return true
 	}
 	base := filepath.Base(slash)
-	if len(base) >= 6 && base[0] == 'I' && base[1] >= 'A' && base[1] <= 'Z' {
-		return true
+	if !(len(base) >= 6 && base[0] == 'I' && base[1] >= 'A' && base[1] <= 'Z') {
+		return false
 	}
-	return false
+	if strings.TrimSpace(workspace) == "" {
+		return false
+	}
+	realWorkspace, errReal := filepath.EvalSymlinks(workspace)
+	if errReal != nil {
+		realWorkspace = filepath.Clean(workspace)
+	}
+	fullPath := filepath.Join(workspace, filepath.FromSlash(strings.TrimPrefix(slash, "./")))
+	if !isRegularFileConfinedInDir(realWorkspace, fullPath) {
+		return false
+	}
+	f, errOpen := os.Open(fullPath)
+	if errOpen != nil {
+		return false
+	}
+	headBytes, errRead := io.ReadAll(io.LimitReader(f, 4096))
+	_ = f.Close()
+	if errRead != nil {
+		return false
+	}
+	if solContractDeclRegex.Match(headBytes) {
+		return false
+	}
+	return solInterfaceDeclRegex.Match(headBytes)
 }
 
 // isScopedExternalPackagePath détecte les dépendances externes préfixées par "@"
@@ -1544,7 +1583,7 @@ func collectSolidityContext(workspace string, scopePaths []string, priorityFiles
 			tier := 1
 			if priorityFiles[norm] {
 				tier = 0
-			} else if isInterfaceSolidityFile(rel) || isScopedExternalPackagePath(rel) {
+			} else if isInterfaceSolidityFile(workspace, rel) || isScopedExternalPackagePath(rel) {
 				tier = 2
 			}
 			list = append(list, candidateFile{rel: rel, tier: tier})
@@ -1643,7 +1682,7 @@ func selectSolcEntrypointFiles(workspace string, scopePaths []string, maxFiles i
 				return nil
 			}
 			rel, errRel := filepath.Rel(workspace, path)
-			if errRel != nil || isExcludedSolidityPath(rel) || isInterfaceSolidityFile(rel) || isScopedExternalPackagePath(rel) {
+			if errRel != nil || isExcludedSolidityPath(rel) || isInterfaceSolidityFile(workspace, rel) || isScopedExternalPackagePath(rel) {
 				return nil
 			}
 			if applyScope && !matchesScopePaths(rel, scopePaths) {
@@ -2038,10 +2077,16 @@ func resolveLocalSolcBinary(detectedVer string) string {
 	return ""
 }
 
+// stripANSICodes supprime toute séquence de couleur/style terminal ANSI
+// ("\x1b[...m") afin de garder des signaux Foundry propres et compacts.
+func stripANSICodes(s string) string {
+	return ansiEscapeRegex.ReplaceAllString(s, "")
+}
+
 // runFoundryInvariantFuzzing exécute les tests d'invariants Foundry existants
 // du dépôt ("forge test --offline --use <solc> --match-test invariant --fuzz-runs 64")
 // sous l'utilisateur isolé "nobody" (sans accès réseau ni FFI). Retourne les
-// échecs "[FAIL]" détectés pour les injecter comme signaux forts dans Gemini.
+// échecs "[FAIL]" détectés (nettoyés des codes ANSI) pour les injecter dans Gemini.
 func runFoundryInvariantFuzzing(ctx context.Context, workspace, sandboxUser, sandboxHome string) string {
 	if _, err := exec.LookPath("forge"); err != nil {
 		return ""
@@ -2061,15 +2106,15 @@ func runFoundryInvariantFuzzing(ctx context.Context, workspace, sandboxUser, san
 	}
 
 	// Exécuté en mode hors-ligne (--offline --use <solc>), sous utilisateur
-	// sandbox + HOME isolé, avec FOUNDRY_FFI=false et FOUNDRY_FS_PERMISSIONS=[]
-	// (aucun accès fichier/réseau, et zéro dépendance au cache "~/.svm").
+	// sandbox + HOME isolé, avec FOUNDRY_FFI=false, FOUNDRY_FS_PERMISSIONS=[] et NO_COLOR=1.
 	out, err := runUntrustedCommandWithTimeout(ctx, workspace, sandboxUser, sandboxHome, 3*time.Minute, extraEnv,
 		"forge", forgeArgs...)
-	if err == nil || strings.TrimSpace(out) == "" {
+	cleanOut := stripANSICodes(out)
+	if err == nil || strings.TrimSpace(cleanOut) == "" {
 		return ""
 	}
-	if strings.Contains(out, "[FAIL") {
-		return "Foundry Invariant Fuzzing Failures:\n" + truncateStr(out, 2500) + "\n"
+	if strings.Contains(cleanOut, "[FAIL") {
+		return "Foundry Invariant Fuzzing Failures:\n" + truncateStr(cleanOut, 2500) + "\n"
 	}
 	return ""
 }
@@ -2077,6 +2122,22 @@ func runFoundryInvariantFuzzing(ctx context.Context, workspace, sandboxUser, san
 // ==============================================================================
 // 6. ANALYSE COGNITIVE GEMINI (x-goog-api-key, MULTI-BLOCS THOUGHT, RETRY)
 // ==============================================================================
+
+// isGeminiAccountQuotaExhausted détecte un HTTP 429 définitif de quota compte /
+// facturation Google AI Studio ("You exceeded your current quota, please check
+// your plan and billing details") afin d'arrêter immédiatement les retries
+// inutiles et de déclencher le coupe-circuit quotidien sur le VPS-1.
+func isGeminiAccountQuotaExhausted(statusCode int, body []byte) bool {
+	if statusCode != http.StatusTooManyRequests {
+		return false
+	}
+	lower := strings.ToLower(string(body))
+	return strings.Contains(lower, "exceeded your current quota") ||
+		strings.Contains(lower, "check your plan and billing") ||
+		strings.Contains(lower, "billing details") ||
+		strings.Contains(lower, "generate_requests_per_model_per_day") ||
+		strings.Contains(lower, "requests per day")
+}
 
 // isRetryableGeminiStatus identifie les codes HTTP transitoires de l'API
 // Gemini (HTTP 429 rate-limit et erreurs serveur 5xx) justifiant un retry.
@@ -2122,9 +2183,9 @@ func callGeminiInvariantPass(
 	apiKey, model, thinkingLevel string,
 	t BatchTargetItem,
 	docsContext, solidityBundle string,
-) (string, int) {
+) (string, int, bool) {
 	if apiKey == "" {
-		return "", 0
+		return "", 0, false
 	}
 
 	var prompt strings.Builder
@@ -2174,7 +2235,7 @@ func callGeminiInvariantPass(
 	for attempt := 0; attempt <= len(workerRetryBackoffs); attempt++ {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, reqURL, bytes.NewReader(raw))
 		if err != nil {
-			return "", callsUsed
+			return "", callsUsed, false
 		}
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("x-goog-api-key", apiKey)
@@ -2183,12 +2244,12 @@ func callGeminiInvariantPass(
 		resp, err := client.Do(req)
 		if err != nil {
 			log.Printf("⚠️ [PASS 1] Échec réseau (non bloquant) : %v", redactSecretError(err, apiKey))
-			return "", callsUsed
+			return "", callsUsed, false
 		}
 		b, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 		resp.Body.Close()
 		if readErr != nil {
-			return "", callsUsed
+			return "", callsUsed, false
 		}
 
 		if resp.StatusCode == http.StatusBadRequest && !retriedWithoutThinkCfg {
@@ -2201,18 +2262,25 @@ func callGeminiInvariantPass(
 			}
 		}
 
+		// Arrêt immédiat si le quota de compte/facturation Google AI Studio est épuisé :
+		// inutile de retenter 3 fois en Passe 1 puis encore 3 fois en Passe 2.
+		if isGeminiAccountQuotaExhausted(resp.StatusCode, b) {
+			log.Printf("🛑 [PASS 1] Quota compte/facturation Gemini épuisé (HTTP 429) : arrêt immédiat.")
+			return "", callsUsed, true
+		}
+
 		if isRetryableGeminiStatus(resp.StatusCode) && attempt < len(workerRetryBackoffs) {
 			wait := workerRetryBackoffs[attempt]
 			select {
 			case <-ctx.Done():
-				return "", callsUsed
+				return "", callsUsed, false
 			case <-time.After(wait):
 				continue
 			}
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			log.Printf("⚠️ [PASS 1] Gemini HTTP %d (non bloquant, passage direct en Passe 2).", resp.StatusCode)
-			return "", callsUsed
+			return "", callsUsed, false
 		}
 		respBytes = b
 		break
@@ -2226,13 +2294,13 @@ func callGeminiInvariantPass(
 		} `json:"candidates"`
 	}
 	if err := json.Unmarshal(respBytes, &apiResp); err != nil || len(apiResp.Candidates) == 0 {
-		return "", callsUsed
+		return "", callsUsed, false
 	}
 	text, hasNonThought := extractGeminiResponseText(apiResp.Candidates[0].Content.Parts)
 	if !hasNonThought || strings.TrimSpace(text) == "" {
-		return "", callsUsed
+		return "", callsUsed, false
 	}
-	return truncateStr(strings.TrimSpace(text), maxInvariantMapChars), callsUsed
+	return truncateStr(strings.TrimSpace(text), maxInvariantMapChars), callsUsed, false
 }
 
 // callGeminiAudit exécute la Passe 2 (chasse profonde aux vulnérabilités
@@ -2394,6 +2462,11 @@ func callGeminiAudit(
 				attempt--
 				continue
 			}
+		}
+
+		if isGeminiAccountQuotaExhausted(resp.StatusCode, b) {
+			errQuota := fmt.Errorf("%w (HTTP 429) : %s", errGeminiQuotaExhausted, truncateStr(string(b), 240))
+			return nil, callsUsed, redactSecretError(errQuota, apiKey)
 		}
 
 		if isRetryableGeminiStatus(resp.StatusCode) {
@@ -2626,9 +2699,19 @@ func auditSingleTarget(ctx context.Context, client *http.Client, cfg WorkerConfi
 	totalCallsUsed := 0
 	invariantMap := ""
 	if t.PriorityScore >= multiPassPriorityThreshold || strings.TrimSpace(gitDiff) != "" {
-		var pass1Calls int
-		invariantMap, pass1Calls = callGeminiInvariantPass(ctx, client, cfg.GeminiAPIKey, model, cfg.ThinkingLevel, t, docsContext, solidityBundle)
+		var (
+			pass1Calls     int
+			quotaExhausted bool
+		)
+		invariantMap, pass1Calls, quotaExhausted = callGeminiInvariantPass(ctx, client, cfg.GeminiAPIKey, model, cfg.ThinkingLevel, t, docsContext, solidityBundle)
 		totalCallsUsed += pass1Calls
+		if quotaExhausted {
+			payload.GeminiCallsUsed = totalCallsUsed
+			payload.Status = "error"
+			payload.QuotaExhausted = true
+			payload.ErrorMessage = truncateStr(errGeminiQuotaExhausted.Error()+" (HTTP 429 en Passe 1)", maxWebhookErrorChars)
+			return payload
+		}
 	}
 
 	findings, pass2Calls, errAudit := callGeminiAudit(
@@ -2638,6 +2721,9 @@ func auditSingleTarget(ctx context.Context, client *http.Client, cfg WorkerConfi
 	payload.GeminiCallsUsed = totalCallsUsed
 	if errAudit != nil {
 		payload.Status = "error"
+		if errors.Is(errAudit, errGeminiQuotaExhausted) {
+			payload.QuotaExhausted = true
+		}
 		payload.ErrorMessage = truncateStr(errAudit.Error(), maxWebhookErrorChars)
 		return payload
 	}

@@ -141,6 +141,9 @@ func TestSanitizedChildEnvBlocksSecretsAndFS(t *testing.T) {
 	if !strings.Contains(joined, "FOUNDRY_FFI=false") || !strings.Contains(joined, "FOUNDRY_FS_PERMISSIONS=[]") {
 		t.Fatalf("missing Foundry sandbox flags in child env: %s", joined)
 	}
+	if !strings.Contains(joined, "NO_COLOR=1") || !strings.Contains(joined, "CLICOLOR=0") {
+		t.Fatalf("missing NO_COLOR=1 / CLICOLOR=0 in child env: %s", joined)
+	}
 }
 
 // TestWorkerExtractGeminiResponseText vérifie le filtrage des blocs internes
@@ -236,5 +239,38 @@ func TestParseAderynJSON(t *testing.T) {
 	}
 	if !priority["src/vault.sol"] {
 		t.Fatalf("expected src/vault.sol promoted to priorityFiles, got %+v", priority)
+	}
+}
+
+// TestIsInterfaceSolidityFileContentAware vérifie que les contrats réels dont le
+// nom commence par "I" + majuscule (ex. "IDOFactory.sol") ne sont pas relégués en
+// Rang 2, tandis que les vraies interfaces ("IVault.sol") le sont bien.
+func TestIsInterfaceSolidityFileContentAware(t *testing.T) {
+	dir := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(dir, "src"), 0o755)
+	_ = os.WriteFile(filepath.Join(dir, "src", "IDOFactory.sol"), []byte("pragma solidity ^0.8.24;\ncontract IDOFactory {}\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "src", "IVault.sol"), []byte("pragma solidity ^0.8.24;\ninterface IVault { function deposit() external; }\n"), 0o644)
+
+	if isInterfaceSolidityFile(dir, "src/IDOFactory.sol") {
+		t.Fatal("real contract IDOFactory.sol must NOT be demoted as an interface")
+	}
+	if !isInterfaceSolidityFile(dir, "src/IVault.sol") {
+		t.Fatal("real interface IVault.sol must be classified as an interface")
+	}
+}
+
+// TestStripANSICodesAndQuotaExhausted vérifie le nettoyage des séquences ANSI de
+// Foundry et la détection immédiate des HTTP 429 de quota compte/facturation épuisé.
+func TestStripANSICodesAndQuotaExhausted(t *testing.T) {
+	got := stripANSICodes("\x1b[31m[FAIL. Reason: assertion failed]\x1b[0m invariant_solvency()")
+	if got != "[FAIL. Reason: assertion failed] invariant_solvency()" {
+		t.Fatalf("unexpected ANSI-stripped output: %q", got)
+	}
+	billing429 := []byte(`{"error":{"code":429,"message":"You exceeded your current quota, please check your plan and billing details."}}`)
+	if !isGeminiAccountQuotaExhausted(429, billing429) {
+		t.Fatal("expected billing/quota 429 to be detected")
+	}
+	if isGeminiAccountQuotaExhausted(503, []byte("overloaded")) {
+		t.Fatal("503 overload must remain retryable")
 	}
 }
