@@ -8,7 +8,7 @@
 # 2025–2026) et exécutées gratuitement sur les runners 4-vCPU ("audit_runner.go")
 # AVANT d'appeler Gemini.
 #
-# POURQUOI UTILISER SEMGREP EN COMPLÉMENT D'ADERYN, SLITHER ET GEMINI ?
+# POURQUOI UTILISER SEMGREP EN COMPLÉMENT DE SLITHER, FOUNDRY ET GEMINI ?
 #   - Slither a besoin que le projet compile entièrement (parfois bloqué par
 #     des dépendances exotiques ou un remapping manquant).
 #   - Semgrep analyse directement l'AST des fichiers ".sol" en quelques
