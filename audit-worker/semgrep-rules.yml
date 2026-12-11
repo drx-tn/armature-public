@@ -327,7 +327,7 @@ rules:
       - pattern: $ROUTER.swapExactTokensForTokens($AMT, 0, ...)
       - pattern: $ROUTER.swapExactETHForTokens(0, ...)
       - pattern: $ROUTER.swapExactTokensForETH($AMT, 0, ...)
-      - pattern: "amountOutMinimum: 0"
+      - pattern-regex: '\bamountOutMinimum\s*:\s*0\b'
     metadata:
       category: security
       cwe: "CWE-682"
@@ -407,7 +407,7 @@ rules:
       protection: validators/searchers can hold and execute the transaction at an
       unfavorable future price.
     pattern-either:
-      - pattern: "deadline: block.timestamp"
+      - pattern-regex: '\bdeadline\s*:\s*block\.timestamp\b'
       - pattern: $ROUTER.swapExactTokensForTokens($A, $B, $C, $D, block.timestamp)
     metadata:
       category: security

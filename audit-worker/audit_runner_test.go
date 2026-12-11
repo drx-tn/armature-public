@@ -274,3 +274,20 @@ func TestStripANSICodesAndQuotaExhausted(t *testing.T) {
 		t.Fatal("503 overload must remain retryable")
 	}
 }
+
+// TestCompareSemver vérifie que la comparaison des versions solc est bien
+// numérique sémantique ("0.8.28" > "0.8.9") et non lexicographique.
+func TestCompareSemver(t *testing.T) {
+	if compareSemver("0.8.28", "0.8.9") <= 0 {
+		t.Fatal("expected 0.8.28 > 0.8.9")
+	}
+	if compareSemver("0.8.9", "0.8.28") >= 0 {
+		t.Fatal("expected 0.8.9 < 0.8.28")
+	}
+	if compareSemver("0.8.24", "0.8.24") != 0 {
+		t.Fatal("expected 0.8.24 == 0.8.24")
+	}
+	if got := semverMajorMinor("0.8.28"); got != "0.8" {
+		t.Fatalf("expected major.minor '0.8', got %q", got)
+	}
+}

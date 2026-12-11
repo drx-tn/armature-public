@@ -19,11 +19,12 @@
 # OUTILS INSTALLÉS SUR LE RUNNER 4-VCPU (ISOLATION D'UID "SANDBOX_USER=nobody") :
 #   1. Go 1.27.4           : compile "audit-worker/audit_runner.go" (< 2s).
 #   2. Foundry (stable)    : fuzzing hors-ligne des invariants ("forge test --offline").
-#   3. Semgrep             : applique les 22 règles DeFi de "semgrep-rules.yml".
+#   3. Semgrep             : applique et valide ("--validate") les 22 règles DeFi
+#                            de "semgrep-rules.yml".
 #   4. Aderyn (Cyfrin)     : analyseur AST Rust ultra-rapide (installation résiliente).
 #   5. Slither + solc      : analyse statique Solidity multi-versions (0.8.19
-#                            à 0.8.30 installées de manière résiliente) avec
-#                            sélection auto selon le pragma ("SOLC_VERSION").
+#                            à 0.8.30 + installation à la demande) avec détection
+#                            sémantique unique partagée entre Slither et Foundry.
 #   6. Audit Multi-Passes  : Gemini 4 Hydrogen lit README.md/scope.txt, cartographie
 #                            les invariants & flux cross-contract (Passe 1) puis
 #                            recherche les failles critiques/élevées (Passe 2).
@@ -142,6 +143,7 @@ jobs:
           go version
           forge --version
           semgrep --version
+          semgrep --validate --config "${GITHUB_WORKSPACE}/audit-worker/semgrep-rules.yml" || echo "⚠️ Validation Semgrep avertissement (non bloquant)."
           aderyn --version || echo "ℹ️ Aderyn non disponible sur ce run (ignoré sans erreur)."
           slither --version
           solc --version || true

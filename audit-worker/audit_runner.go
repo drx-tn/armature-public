@@ -29,10 +29,13 @@
 //      - Semgrep : 22 règles DeFi (chemin absolu, filtrées par "scope_paths").
 //      - Aderyn  : analyseur AST Rust (si présent sur le runner, résilient),
 //                  signaux High/Low promus en Rang 0.
-//      - Slither : fichier config temporaire vide ("{}"), sélection auto de la
-//        version "solc" via le pragma ("SOLC_VERSION"), mode "foundry" si
-//        "foundry.toml" existe ou mode "solc" ciblant directement les fichiers
-//        ".sol" métier (bloque toute exécution JS Hardhat/Truffle).
+//      - Détection "solc" unique ("detectMatchingSolcVersion") : tri numérique
+//        sémantique ("compareSemver"), lecture prioritaire de "foundry.toml",
+//        compatibilité des pragmas ouverts ("^0.8.x" / ">=0.8.x") et installation
+//        à la demande via "solc-select", partagée entre Slither et Foundry.
+//      - Slither : fichier config temporaire vide ("{}"), variable "SOLC_VERSION"
+//        partagée, mode "foundry" si "foundry.toml" existe ou mode "solc" ciblant
+//        directement les fichiers ".sol" métier (bloque tout JS Hardhat/Truffle).
 //      - Foundry : "forge test --offline --use <solc>" avec FOUNDRY_FFI=false,
 //        FOUNDRY_FS_PERMISSIONS=[], NO_COLOR=1/CLICOLOR=0 et nettoyage ANSI
 //        (bloque tout accès réseau/disque et garde des signaux compacts).
@@ -120,7 +123,8 @@ const (
 
 var (
 	errGeminiQuotaExhausted = errors.New("quota de compte/facturation Gemini épuisé")
-	pragmaSolcVersionRegex  = regexp.MustCompile(`pragma\s+solidity\s+[^;]*?(0\.\d+\.\d+)`)
+	foundrySolcConfigRegex  = regexp.MustCompile(`(?m)^\s*solc(?:_version)?\s*=\s*["'](0\.\d+\.\d+)["']`)
+	pragmaSolcVersionRegex  = regexp.MustCompile(`pragma\s+solidity\s+([^;]*?)(0\.\d+\.\d+)`)
 	installedSolcVerRegex   = regexp.MustCompile(`0\.\d+\.\d+`)
 	ansiEscapeRegex         = regexp.MustCompile(`\x1b\[[0-9;]*[a-zA-Z]`)
 	solContractDeclRegex    = regexp.MustCompile(`(?m)^\s*(?:abstract\s+)?(?:contract|library)\s+[A-Za-z_][A-Za-z0-9_]*`)
@@ -1280,8 +1284,52 @@ func generateEtherscanRemappings(workspace string) {
 	}
 }
 
-// detectMatchingSolcVersion détecte le pragma Solidity dominant du workspace
-// et le fait correspondre à une version réellement installée dans solc-select.
+// compareSemver compare numériquement deux versions Solidity "X.Y.Z" (ex.
+// "0.8.28" > "0.8.9", contrairement au tri lexicographique de chaînes).
+// Retourne -1 si a < b, 0 si a == b, +1 si a > b.
+func compareSemver(a, b string) int {
+	pa := strings.Split(strings.TrimSpace(a), ".")
+	pb := strings.Split(strings.TrimSpace(b), ".")
+	maxLen := len(pa)
+	if len(pb) > maxLen {
+		maxLen = len(pb)
+	}
+	for i := 0; i < maxLen; i++ {
+		var va, vb int
+		if i < len(pa) {
+			va, _ = strconv.Atoi(pa[i])
+		}
+		if i < len(pb) {
+			vb, _ = strconv.Atoi(pb[i])
+		}
+		if va < vb {
+			return -1
+		}
+		if va > vb {
+			return 1
+		}
+	}
+	return 0
+}
+
+// semverMajorMinor retourne le préfixe "X.Y" d'une version "X.Y.Z" (ex. "0.8").
+func semverMajorMinor(v string) string {
+	parts := strings.Split(strings.TrimSpace(v), ".")
+	if len(parts) >= 2 {
+		return parts[0] + "." + parts[1]
+	}
+	return ""
+}
+
+// detectMatchingSolcVersion détecte la version Solidity dominante du workspace
+// (priorité à "foundry.toml", sinon pragmas des contrats métier) et la résout
+// via un tri numérique sémantique :
+//   - Si la version exacte est déjà installée dans solc-select -> utilisée telle quelle.
+//   - Si le pragma est ouvert ("^0.8.x" ou ">=0.8.x") -> sélectionne le solc 0.8.x
+//     installé le plus récent >= version demandée (zéro téléchargement).
+//   - Si le projet épingle une version exacte absente (ex. 0.8.22, 0.8.27, 0.8.29) ->
+//     tente une installation à la demande via "solc-select install" + chmod a+rX
+//     pour que l'utilisateur sandbox "nobody" puisse exécuter le binaire.
 func detectMatchingSolcVersion(ctx context.Context, workspace string) string {
 	if _, err := exec.LookPath("solc-select"); err != nil {
 		return ""
@@ -1291,11 +1339,32 @@ func detectMatchingSolcVersion(ctx context.Context, workspace string) string {
 		return ""
 	}
 	installed := make(map[string]bool)
+	var installedList []string
 	for _, m := range installedSolcVerRegex.FindAllString(outVers, -1) {
-		installed[m] = true
+		if !installed[m] {
+			installed[m] = true
+			installedList = append(installedList, m)
+		}
 	}
 	if len(installed) == 0 {
 		return ""
+	}
+	sort.Slice(installedList, func(i, j int) bool {
+		return compareSemver(installedList[i], installedList[j]) > 0
+	})
+
+	tryInstallOnDemand := func(ver string) bool {
+		if !installedSolcVerRegex.MatchString(ver) {
+			return false
+		}
+		if _, errInst := runCommandWithTimeout(ctx, "", 60*time.Second, "solc-select", "install", ver); errInst != nil {
+			return false
+		}
+		if realHome := strings.TrimSpace(os.Getenv("HOME")); realHome != "" {
+			_, _ = runCommandWithTimeout(ctx, "", 15*time.Second, "chmod", "-R", "a+rX", filepath.Join(realHome, ".solc-select"))
+		}
+		installed[ver] = true
+		return true
 	}
 
 	realWorkspace, errReal := filepath.EvalSymlinks(workspace)
@@ -1303,7 +1372,22 @@ func detectMatchingSolcVersion(ctx context.Context, workspace string) string {
 		realWorkspace = filepath.Clean(workspace)
 	}
 
+	// 1. Priorité à une version explicitement épinglée dans foundry.toml
+	tomlPath := filepath.Join(workspace, "foundry.toml")
+	if isRegularFileConfinedInDir(realWorkspace, tomlPath) {
+		if tomlBytes, errToml := os.ReadFile(tomlPath); errToml == nil {
+			if m := foundrySolcConfigRegex.FindSubmatch(tomlBytes); len(m) == 2 {
+				pinned := string(m[1])
+				if installed[pinned] || tryInstallOnDemand(pinned) {
+					return pinned
+				}
+			}
+		}
+	}
+
+	// 2. Analyse des pragmas Solidity sur les contrats métier (jusqu'à 40 fichiers)
 	counts := make(map[string]int)
+	rangeCompat := make(map[string]bool)
 	scanned := 0
 	_ = filepath.WalkDir(workspace, func(path string, d os.DirEntry, err error) error {
 		if err != nil || d.Type()&os.ModeSymlink != 0 || d.IsDir() || scanned >= 40 {
@@ -1322,21 +1406,57 @@ func detectMatchingSolcVersion(ctx context.Context, workspace string) string {
 		if len(head) > 1500 {
 			head = head[:1500]
 		}
-		if match := pragmaSolcVersionRegex.FindStringSubmatch(head); len(match) == 2 {
-			counts[match[1]]++
+		if match := pragmaSolcVersionRegex.FindStringSubmatch(head); len(match) == 3 {
+			prefixOp := strings.TrimSpace(match[1])
+			ver := match[2]
+			counts[ver]++
+			if strings.Contains(prefixOp, "^") || strings.Contains(prefixOp, ">=") || strings.Contains(prefixOp, ">") {
+				rangeCompat[ver] = true
+			}
 		}
 		return nil
 	})
 
-	bestVer := ""
-	bestCount := 0
+	// Sélectionne la version dominante (tri numérique sémantique en cas d'égalité)
+	dominantVer := ""
+	dominantCount := 0
 	for ver, cnt := range counts {
-		if installed[ver] && (cnt > bestCount || (cnt == bestCount && ver > bestVer)) {
-			bestVer = ver
-			bestCount = cnt
+		if cnt > dominantCount || (cnt == dominantCount && compareSemver(ver, dominantVer) > 0) {
+			dominantVer = ver
+			dominantCount = cnt
 		}
 	}
-	return bestVer
+	if dominantVer == "" {
+		return installedList[0]
+	}
+	if installed[dominantVer] {
+		return dominantVer
+	}
+
+	// Si le pragma est ouvert (^0.8.x ou >=0.8.x), choisit le solc installé le plus
+	// récent de la même série X.Y >= dominantVer (sans rien télécharger).
+	if rangeCompat[dominantVer] {
+		wantSeries := semverMajorMinor(dominantVer)
+		for _, cand := range installedList {
+			if semverMajorMinor(cand) == wantSeries && compareSemver(cand, dominantVer) >= 0 {
+				return cand
+			}
+		}
+	}
+
+	// Version exacte absente (ex. 0.8.22, 0.8.27, 0.8.29) : installation à la demande
+	if tryInstallOnDemand(dominantVer) {
+		return dominantVer
+	}
+
+	// Repli final : meilleure version déjà installée de la même série X.Y
+	wantSeries := semverMajorMinor(dominantVer)
+	for _, cand := range installedList {
+		if semverMajorMinor(cand) == wantSeries {
+			return cand
+		}
+	}
+	return installedList[0]
 }
 
 // collectProtocolDocsContext lit de manière confinée (sans lien symbolique)
@@ -1920,7 +2040,7 @@ func runAderyn(ctx context.Context, workspace, sandboxUser, sandboxHome string, 
 //     "solc" ciblant directement les fichiers .sol métier pour éviter l'erreur
 //     "InvalidCompilation: . is a directory" et bloquer Hardhat/Truffle JS)
 //   - la version solc sélectionnée dynamiquement via SOLC_VERSION.
-func runSlither(ctx context.Context, workspace, sandboxUser, sandboxHome string, scopePaths []string, priorityFiles map[string]bool) string {
+func runSlither(ctx context.Context, workspace, sandboxUser, sandboxHome, detectedSolc string, scopePaths []string, priorityFiles map[string]bool) string {
 	if _, err := exec.LookPath("slither"); err != nil {
 		return ""
 	}
@@ -1942,7 +2062,7 @@ func runSlither(ctx context.Context, workspace, sandboxUser, sandboxHome string,
 	_ = os.Chmod(cfgPath, 0o644)
 
 	var extraEnv []string
-	if detectedSolc := detectMatchingSolcVersion(ctx, workspace); detectedSolc != "" {
+	if detectedSolc != "" {
 		extraEnv = append(extraEnv, "SOLC_VERSION="+detectedSolc)
 	}
 
@@ -2087,7 +2207,7 @@ func stripANSICodes(s string) string {
 // du dépôt ("forge test --offline --use <solc> --match-test invariant --fuzz-runs 64")
 // sous l'utilisateur isolé "nobody" (sans accès réseau ni FFI). Retourne les
 // échecs "[FAIL]" détectés (nettoyés des codes ANSI) pour les injecter dans Gemini.
-func runFoundryInvariantFuzzing(ctx context.Context, workspace, sandboxUser, sandboxHome string) string {
+func runFoundryInvariantFuzzing(ctx context.Context, workspace, sandboxUser, sandboxHome, detectedSolc string) string {
 	if _, err := exec.LookPath("forge"); err != nil {
 		return ""
 	}
@@ -2097,7 +2217,6 @@ func runFoundryInvariantFuzzing(ctx context.Context, workspace, sandboxUser, san
 
 	var extraEnv []string
 	forgeArgs := []string{"test", "--offline", "--match-test", "invariant", "--fuzz-runs", "64"}
-	detectedSolc := detectMatchingSolcVersion(ctx, workspace)
 	if detectedSolc != "" {
 		extraEnv = append(extraEnv, "SOLC_VERSION="+detectedSolc)
 	}
@@ -2680,11 +2799,13 @@ func auditSingleTarget(ctx context.Context, client *http.Client, cfg WorkerConfi
 
 	// Analyses statiques & fuzzing hors-ligne exécutés AVANT la collecte du bundle
 	// afin d'injecter en priorité absolue (Rang 0) tous les fichiers signalés.
+	// La version solc optimale est résolue une seule fois puis partagée entre Slither et Foundry.
+	detectedSolc := detectMatchingSolcVersion(ctx, workspace)
 	var signals strings.Builder
 	signals.WriteString(runSemgrep(ctx, workspace, cfg.SemgrepRulesPath, cfg.SandboxUser, sandboxHome, t.ScopePaths, priorityFiles))
 	signals.WriteString(runAderyn(ctx, workspace, cfg.SandboxUser, sandboxHome, t.ScopePaths, priorityFiles))
-	signals.WriteString(runSlither(ctx, workspace, cfg.SandboxUser, sandboxHome, t.ScopePaths, priorityFiles))
-	signals.WriteString(runFoundryInvariantFuzzing(ctx, workspace, cfg.SandboxUser, sandboxHome))
+	signals.WriteString(runSlither(ctx, workspace, cfg.SandboxUser, sandboxHome, detectedSolc, t.ScopePaths, priorityFiles))
+	signals.WriteString(runFoundryInvariantFuzzing(ctx, workspace, cfg.SandboxUser, sandboxHome, detectedSolc))
 
 	docsContext := collectProtocolDocsContext(workspace)
 	solidityBundle, fileCount := collectSolidityContext(workspace, t.ScopePaths, priorityFiles)
