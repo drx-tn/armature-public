@@ -21,10 +21,12 @@
 #   2. Foundry (stable)    : fuzzing hors-ligne des invariants ("forge test --offline").
 #   3. Semgrep             : applique et valide ("--validate") les 22 règles DeFi
 #                            de "semgrep-rules.yml".
-#   4. Aderyn (Cyfrin)     : analyseur AST Rust ultra-rapide (installation résiliente).
-#   5. Slither + solc      : analyse statique Solidity multi-versions (0.8.19
+#   4. Slither + solc      : analyse statique Solidity multi-versions (0.8.19
 #                            à 0.8.30 + installation à la demande) avec détection
 #                            sémantique unique partagée entre Slither et Foundry.
+#                            (Note : Cyfrin ayant archivé Aderyn et retiré ses
+#                            binaires GitHub Releases, le support optionnel reste
+#                            inactif sans ralentir le runner.)
 #   6. Audit Multi-Passes  : Gemini 4 Hydrogen lit README.md/scope.txt, cartographie
 #                            les invariants & flux cross-contract (Passe 1) puis
 #                            recherche les failles critiques/élevées (Passe 2).
@@ -97,34 +99,10 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install Semgrep, Aderyn, Slither & multi-version solc
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
+      - name: Install Semgrep, Slither & multi-version solc
         run: |
           python3 -m pip install --quiet --upgrade pip
           python3 -m pip install --quiet semgrep slither-analyzer solc-select
-
-          # Installation résiliente d'Aderyn (analyseur AST Rust de Cyfrin).
-          # Utilise GITHUB_TOKEN pour éviter tout HTTP 403 rate-limit sur les IP
-          # partagées des runners GitHub Actions ; le "|| true" garantit que le
-          # workflow ne casse jamais si le nom d'archive d'une release évolue.
-          (
-            ADERYN_URL=$(curl -fsSL \
-              -H "Authorization: Bearer ${GITHUB_TOKEN}" \
-              -H "Accept: application/vnd.github+json" \
-              "https://api.github.com/repos/Cyfrin/aderyn/releases/latest" \
-              | python3 -c 'import sys, json; data = json.load(sys.stdin); print(next((a["browser_download_url"] for a in data.get("assets", []) if "x86_64-unknown-linux-gnu.tar.xz" in a.get("name", "")), ""))' 2>/dev/null || true)
-            if [ -n "${ADERYN_URL}" ]; then
-              curl -fsSL "${ADERYN_URL}" -o /tmp/aderyn.tar.xz
-              mkdir -p /tmp/aderyn-extract
-              tar -xJf /tmp/aderyn.tar.xz -C /tmp/aderyn-extract
-              ADERYN_BIN=$(find /tmp/aderyn-extract -type f -name aderyn | head -n 1)
-              if [ -n "${ADERYN_BIN}" ]; then
-                sudo install -m 0755 "${ADERYN_BIN}" /usr/local/bin/aderyn
-              fi
-              rm -rf /tmp/aderyn.tar.xz /tmp/aderyn-extract
-            fi
-          ) || true
 
           # Installation résiliente des versions Solidity courantes (0.8.19 à 0.8.30).
           # Le "|| true" garantit que le workflow n'échoue jamais si une version
@@ -144,7 +122,6 @@ jobs:
           forge --version
           semgrep --version
           semgrep --validate --config "${GITHUB_WORKSPACE}/audit-worker/semgrep-rules.yml" || echo "⚠️ Validation Semgrep avertissement (non bloquant)."
-          aderyn --version || echo "ℹ️ Aderyn non disponible sur ce run (ignoré sans erreur)."
           slither --version
           solc --version || true
 

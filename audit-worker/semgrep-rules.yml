@@ -74,10 +74,10 @@ rules:
       Low-level call/delegatecall/staticcall return value is ignored. A silent
       failure can corrupt accounting or leave funds locked.
     pattern-either:
-      - pattern: $TARGET.call{...}(...);
-      - pattern: $TARGET.call(...);
-      - pattern: $TARGET.delegatecall(...);
-      - pattern: $TARGET.staticcall(...);
+      - pattern: '$TARGET.call{...}(...);'
+      - pattern: '$TARGET.call(...);'
+      - pattern: '$TARGET.delegatecall(...);'
+      - pattern: '$TARGET.staticcall(...);'
     metadata:
       category: security
       cwe: "CWE-252"
@@ -93,8 +93,8 @@ rules:
       delegatecall detected. Verify strict target whitelisting, access control,
       storage layout compatibility, and msg.value reuse inside loops.
     pattern-either:
-      - pattern: $TARGET.delegatecall(...)
-      - pattern: $TARGET.delegatecall{...}(...)
+      - pattern: '$TARGET.delegatecall(...)'
+      - pattern: '$TARGET.delegatecall{...}(...)'
     metadata:
       category: security
       cwe: "CWE-829"
@@ -159,7 +159,7 @@ rules:
       ETH transfer via .call{value: ...} detected. Verify Checks-Effects-Interactions
       order (reentrancy), access control on recipient/amount, and pull-over-push
       pattern to prevent revert DoS.
-    pattern: $RECIPIENT.call{value: $AMOUNT}(...)
+    pattern: '$RECIPIENT.call{value: $AMOUNT}(...)'
     metadata:
       category: security
       cwe: "CWE-841"
@@ -362,7 +362,7 @@ rules:
     message: >-
       Division performed before multiplication can cause severe precision loss
       or truncation to zero in share/fee/interest calculations.
-    pattern: ($A / $B) * $C
+    pattern: '($A / $B) * $C'
     metadata:
       category: security
       cwe: "CWE-682"
