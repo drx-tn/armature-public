@@ -595,11 +595,16 @@ func sanitizedChildEnv(extraEnv ...string) []string {
 }
 
 // buildUntrustedCommand construit un sous-processus isolé pour les outils
-// exécutés sur des dépôts tiers non fiables (semgrep, slither, forge).
+// exécutés sur des dépôts tiers non fiables (npm, semgrep, slither, forge).
 // Si "sandboxUser" (ex. "nobody") est configuré et disponible via sudo -n,
 // le sous-processus tourne sous un UID distinct : il lui est impossible de
 // lire "/proc/$PPID/environ" ou "/proc/$PPID/mem" du processus Go parent.
-func buildUntrustedCommand(ctx context.Context, dir, sandboxUser, sandboxHome string, extraEnv []string, name string, args ...string) *exec.Cmd {
+// IMPORTANT (anti-blocage EPERM sur Linux) : "sudo" étant un binaire setuid
+// root, Go (non-root) ne peut pas tuer directement un processus "sudo" expiré.
+// On enveloppe donc l'outil À L'INTÉRIEUR de "sudo" avec GNU "timeout -k 10s
+// <N>s" (qui tourne sous le même UID "nobody" et tue tout le groupe de
+// processus à la seconde exacte), complété par "cmd.WaitDelay = 5s".
+func buildUntrustedCommand(ctx context.Context, dir, sandboxUser, sandboxHome string, timeout time.Duration, extraEnv []string, name string, args ...string) *exec.Cmd {
 	mergedExtra := make([]string, 0, len(extraEnv)+4)
 	mergedExtra = append(mergedExtra, extraEnv...)
 	if sandboxUser != "" {
@@ -619,22 +624,40 @@ func buildUntrustedCommand(ctx context.Context, dir, sandboxUser, sandboxHome st
 		}
 	}
 	childEnv := sanitizedChildEnv(mergedExtra...)
+
+	// Calcul du plafond effectif en secondes (borné par la deadline restante du ctx)
+	effectiveTimeout := timeout
+	if dl, ok := ctx.Deadline(); ok {
+		if rem := time.Until(dl); rem > 0 && (effectiveTimeout <= 0 || rem < effectiveTimeout) {
+			effectiveTimeout = rem
+		}
+	}
+	timeoutSecs := int(effectiveTimeout.Seconds())
+	if timeoutSecs < 5 {
+		timeoutSecs = 5
+	}
+
 	if sandboxUser != "" {
 		if _, errSudo := exec.LookPath("sudo"); errSudo == nil {
-			sudoArgs := make([]string, 0, len(childEnv)+len(args)+6)
+			sudoArgs := make([]string, 0, len(childEnv)+len(args)+10)
 			sudoArgs = append(sudoArgs, "-n", "-u", sandboxUser, "--", "env", "-i")
 			sudoArgs = append(sudoArgs, childEnv...)
+			if _, errTO := exec.LookPath("timeout"); errTO == nil && effectiveTimeout > 0 {
+				sudoArgs = append(sudoArgs, "timeout", "-k", "10s", fmt.Sprintf("%ds", timeoutSecs))
+			}
 			sudoArgs = append(sudoArgs, name)
 			sudoArgs = append(sudoArgs, args...)
 			cmd := exec.CommandContext(ctx, "sudo", sudoArgs...)
 			cmd.Dir = dir
 			cmd.Env = childEnv
+			cmd.WaitDelay = 5 * time.Second
 			return cmd
 		}
 	}
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Dir = dir
 	cmd.Env = childEnv
+	cmd.WaitDelay = 5 * time.Second
 	return cmd
 }
 
@@ -699,6 +722,7 @@ func runCommandWithTimeout(parent context.Context, dir string, timeout time.Dura
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Dir = dir
 	cmd.Env = sanitizedChildEnv()
+	cmd.WaitDelay = 5 * time.Second
 	var out bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &out
@@ -706,14 +730,16 @@ func runCommandWithTimeout(parent context.Context, dir string, timeout time.Dura
 	return out.String(), err
 }
 
-// runUntrustedCommandWithTimeout exécute un outil tiers (ex. Foundry) sur du
+// runUntrustedCommandWithTimeout exécute un outil tiers (ex. Foundry, npm) sur du
 // code non fiable sous l'utilisateur isolé "sandboxUser" ("nobody") dans un
 // environnement purgé de tout secret, en fusionnant stdout et stderr sous timeout.
+// Le contexte Go dispose d'une marge (+15s) afin que GNU "timeout -k 10s"
+// exécuté à l'intérieur de "nobody" termine proprement le groupe de processus.
 func runUntrustedCommandWithTimeout(parent context.Context, dir, sandboxUser, sandboxHome string, timeout time.Duration, extraEnv []string, name string, args ...string) (string, error) {
-	ctx, cancel := context.WithTimeout(parent, timeout)
+	ctx, cancel := context.WithTimeout(parent, timeout+15*time.Second)
 	defer cancel()
 
-	cmd := buildUntrustedCommand(ctx, dir, sandboxUser, sandboxHome, extraEnv, name, args...)
+	cmd := buildUntrustedCommand(ctx, dir, sandboxUser, sandboxHome, timeout, extraEnv, name, args...)
 	var out bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &out
@@ -745,12 +771,13 @@ func runGitCommandWithTimeout(parent context.Context, dir string, timeout time.D
 }
 
 // runUntrustedCommandSeparateOut isole strictement stdout/stderr, purge les
-// secrets et bascule sous "sandboxUser" si configuré.
+// secrets et bascule sous "sandboxUser" si configuré (avec GNU "timeout -k 10s"
+// interne afin d'éviter tout blocage EPERM sur "sudo").
 func runUntrustedCommandSeparateOut(parent context.Context, dir, sandboxUser, sandboxHome string, timeout time.Duration, extraEnv []string, name string, args ...string) (stdout, stderr string, err error) {
-	ctx, cancel := context.WithTimeout(parent, timeout)
+	ctx, cancel := context.WithTimeout(parent, timeout+15*time.Second)
 	defer cancel()
 
-	cmd := buildUntrustedCommand(ctx, dir, sandboxUser, sandboxHome, extraEnv, name, args...)
+	cmd := buildUntrustedCommand(ctx, dir, sandboxUser, sandboxHome, timeout, extraEnv, name, args...)
 	var outBuf, errBuf bytes.Buffer
 	cmd.Stdout = &outBuf
 	cmd.Stderr = &errBuf
