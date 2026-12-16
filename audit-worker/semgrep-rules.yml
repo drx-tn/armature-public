@@ -74,9 +74,7 @@ rules:
       Low-level call/delegatecall/staticcall return value is ignored. A silent
       failure can corrupt accounting or leave funds locked.
     pattern-either:
-      - patterns:
-          - pattern: '$TARGET.call{...}(...)'
-          - pattern-not-regex: '=\s*[^;\n]*\.call\s*\{'
+      - pattern-regex: '(?m)^[ \t]*[A-Za-z0-9_.\[\]()]+\s*\.\s*call\s*\{[^}]*\}\s*\('
       - pattern: '$TARGET.call(...);'
       - pattern: '$TARGET.delegatecall(...);'
       - pattern: '$TARGET.staticcall(...);'
@@ -96,7 +94,7 @@ rules:
       storage layout compatibility, and msg.value reuse inside loops.
     pattern-either:
       - pattern: '$TARGET.delegatecall(...)'
-      - pattern: '$TARGET.delegatecall{...}(...)'
+      - pattern-regex: '\.delegatecall\s*\{[^}]*\}\s*\('
     metadata:
       category: security
       cwe: "CWE-829"
@@ -161,7 +159,7 @@ rules:
       ETH transfer via .call{value: ...} detected. Verify Checks-Effects-Interactions
       order (reentrancy), access control on recipient/amount, and pull-over-push
       pattern to prevent revert DoS.
-    pattern: '$RECIPIENT.call{value: $AMOUNT}(...)'
+    pattern-regex: '\.call\s*\{[^}]*\bvalue\s*:[^}]*\}\s*\('
     metadata:
       category: security
       cwe: "CWE-841"
@@ -194,7 +192,7 @@ rules:
       (virtual shares/offset, dead shares, or internal accounting).
     patterns:
       - pattern-inside: |
-          function totalAssets(...) ... {
+          function totalAssets(...) {
             ...
           }
       - pattern: $ASSET.balanceOf(address(this))
@@ -382,17 +380,10 @@ rules:
       and _disableInitializers() in the implementation constructor.
     patterns:
       - pattern: |
-          function initialize(...) ... {
+          function initialize(...) {
             ...
           }
-      - pattern-not: |
-          function initialize(...) ... initializer ... {
-            ...
-          }
-      - pattern-not: |
-          function initialize(...) ... reinitializer(...) ... {
-            ...
-          }
+      - pattern-not-regex: 'function\s+initialize\s*\([^)]*\)[^{]*\b(?:initializer|reinitializer)\b'
     metadata:
       category: security
       cwe: "CWE-284"
@@ -446,19 +437,19 @@ rules:
       replay protection, and safe handling of untrusted payload / gas griefing.
     pattern-either:
       - pattern: |
-          function lzReceive(...) ... {
+          function lzReceive(...) {
             ...
           }
       - pattern: |
-          function lzCompose(...) ... {
+          function lzCompose(...) {
             ...
           }
       - pattern: |
-          function _ccipReceive(...) ... {
+          function _ccipReceive(...) {
             ...
           }
       - pattern: |
-          function ccipReceive(...) ... {
+          function ccipReceive(...) {
             ...
           }
     metadata:
