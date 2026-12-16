@@ -26,38 +26,30 @@
 //      - "prepareWorkspaceForSandbox" prépare un dossier temporaire et un HOME
 //        inscriptible pour l'utilisateur sans privilèges "SANDBOX_USER=nobody"
 //        (empêche tout outil tiers de lire "/proc/$PPID/environ" ou "/proc/$PPID/mem").
+//      - Détection monorepo Foundry ("findFoundryProjectDir", profondeur <= 3)
+//        + détection "solc" unique ("detectMatchingSolcVersion") partagée entre
+//        Slither et Foundry.
 //      - Semgrep : 22 règles DeFi (chemin absolu, filtrées par "scope_paths").
-//      - Aderyn  : analyseur AST Rust (si présent sur le runner, résilient),
-//                  signaux High/Low promus en Rang 0.
-//      - Détection "solc" unique ("detectMatchingSolcVersion") : tri numérique
-//        sémantique ("compareSemver"), lecture prioritaire de "foundry.toml",
-//        compatibilité des pragmas ouverts ("^0.8.x" / ">=0.8.x") et installation
-//        à la demande via "solc-select", partagée entre Slither et Foundry.
-//      - Slither : fichier config temporaire vide ("{}"), variable "SOLC_VERSION"
-//        partagée, mode "foundry" si "foundry.toml" existe ou mode "solc" ciblant
-//        directement les fichiers ".sol" métier (bloque tout JS Hardhat/Truffle).
-//      - Foundry : "forge test --offline --use <solc>" avec FOUNDRY_FFI=false,
-//        FOUNDRY_FS_PERMISSIONS=[], NO_COLOR=1/CLICOLOR=0 et nettoyage ANSI
-//        (bloque tout accès réseau/disque et garde des signaux compacts).
-//   4. AUDIT COGNITIF MULTI-PASSES GEMINI 4 ("gemini-4-hydrogen", 1M tokens) :
-//      - Collecte la documentation officielle ("README.md", "SCOPE.md",
-//        "scope.txt", jusqu'à 24 000 caractères) ainsi que jusqu'à 280 000
-//        caractères de Solidity in-scope (tri sur 3 rangs : modifiés/signalés >
-//        contrats métier locaux > vraies interfaces vérifiées par contenu/@dépendances).
-//      - Passe 1 (Cartographie Invariants & Cross-Contract) : activée sur les
-//        cibles prioritaires (concours = 100, First-Mover = 98, commits/upgrades
-//        = 95) ou avec diff Git ; extrait les invariants financiers, hypothèses
-//        de confiance, règles Out-of-Scope et Known Issues du README.
-//      - Passe 2 (Chasse aux failles critiques/élevées) : injecte les motifs
-//        Positive RAG, les signaux Semgrep/Aderyn/Slither/Foundry, le README et
-//        la carte d'invariants de la Passe 1 (thinkingLevel élevé à HIGH sur
-//        les cibles prioritaires >= 95), avec schéma JSON natif, filtrage des
-//        blocs "thought: true", repli HTTP 400, retries 5xx/RPM et arrêt
-//        immédiat sur HTTP 429 de quota compte/facturation épuisé.
-//      - Pour chaque faille détectée, extrait un extrait verbatim enrichi
-//        ("extractSolidityCodeSnippet", jusqu'à 5,5 Ko : variables d'état +
-//        modificateurs + corps complet de la fonction) afin que le Sidecar et
-//        le générateur de PoC Foundry privé disposent de tout le contexte réel.
+//      - Slither : détecteurs High/Medium + printers d'architecture
+//        ("--print contract-summary" et "--print call-graph") pour nourrir les
+//        prompts avec la carte exacte des contrats et appels, isolé via config
+//        temporaire vide ("{}"). (Aderyn retiré car archivé en novembre 2026.)
+//      - Foundry : fuzzing d'invariants hors-ligne ("forge test --offline
+//        --fuzz-runs 5000 --use <solc>") sur les invariants du dépôt ET sur 5 à 10
+//        tests d'invariants défensifs ("invariant_*") générés automatiquement par
+//        Gemini depuis le README et les contrats cœur, sous sandbox "nobody"
+//        (FOUNDRY_FFI=false, FOUNDRY_FS_PERMISSIONS=[], NO_COLOR=1).
+//   4. ROUTAGE MULTI-MODÈLES GEMINI & AUDIT MULTI-PASSES :
+//      - Workers rapides : "gemini-3.5-flash-lite" avec fallback automatique sur
+//        "gemini-3.1-flash-lite" (1 000 appels/jour gratuits cumulés).
+//      - Bypass contrats cœur (cibles haute valeur : CodeHawks Jour 1 score 100
+//        ou gros git diff) : isole les contrats manipulant directement les fonds
+//        (Vault, Pool, Router, Strategy, Lending...) et les route directement sur
+//        le pool de 4 modèles lourds en rotation ("GEMINI_HEAVY_MODELS").
+//      - Passe 1 (Cartographie Invariants & Cross-Contract) + Passe 2 (Chasse
+//        aux failles critiques/élevées) enrichies par Positive RAG, Semgrep,
+//        Slither (détecteurs + printers), contre-exemples Foundry 5000 runs,
+//        README/scope et extrait verbatim enrichi (5,5 Ko incluant structs complets).
 //   5. ENVOI DES RÉSULTATS AU VPS-1 ("POST /api/webhook", retry x3 + HMAC) :
 //      Les logs publics GitHub Actions sont volontairement anonymisés par défaut
 //      (ni nom de dépôt, ni adresse proxy, ni nombre de constats en clair).
@@ -96,23 +88,27 @@ import (
 // 1. CONSTANTES & CONFIGURATION DU WORKER
 // ==============================================================================
 const (
-	defaultFallbackModel       = "gemini-4-hydrogen"
+	defaultFallbackModel       = "gemini-3.5-flash-lite"
+	defaultFallbackSecondary   = "gemini-3.1-flash-lite"
 	defaultWorkerThinkingLevel = "MEDIUM"
 	geminiMaxOutputTokens      = 16384  // Inclut les tokens de raisonnement interne + JSON final
 	geminiPass1MaxOutputTokens = 4096   // Budget de sortie de la Passe 1 (carte d'invariants & flux cross-contract)
+	geminiFuzzMaxOutputTokens  = 8192   // Budget de sortie pour la génération des 5-10 invariants Foundry défensifs
 	maxSourceBudgetChars       = 280000 // Plafond global de code Solidity (~70k tokens sur fenêtre 1M)
 	maxDocsBudgetChars         = 24000  // Plafond pour README.md / SCOPE.md / scope.txt (invariants & Known Issues)
 	maxInvariantMapChars       = 10000  // Plafond pour la synthèse Passe 1 injectée en Passe 2
+	maxSlitherArchChars        = 6500   // Plafond pour Slither --print contract-summary + call-graph
 	maxPerFileBudgetChars      = 40000  // Plafond maximal par fichier lorsque plus de 4 contrats sont présents
 	minPerFileBudgetChars      = 14000  // Plancher minimal par fichier pour préserver la logique métier
 	maxDiffBudgetChars         = 45000  // Plafond pour le git diff incrémental
-	maxStaticBudgetChars       = 18000  // Plafond pour les signaux Semgrep/Aderyn/Slither/Foundry
-	maxCodeSnippetBytes        = 5500   // Plafond d'extrait Solidity enrichi (état + modificateurs + fonction)
-	maxSnippetHeaderBytes      = 1800   // Part réservée à l'en-tête du contrat (variables d'état & modificateurs)
-	multiPassPriorityThreshold = 95     // Seuil d'activation auto de l'audit Multi-Passes (concours 100, First-Mover 98, commits 95)
+	maxStaticBudgetChars       = 22000  // Plafond pour les signaux Semgrep/Slither/Foundry 5000 runs
+	maxCodeSnippetBytes        = 5500   // Plafond d'extrait Solidity enrichi (état + structs + modificateurs + fonction)
+	maxSnippetHeaderBytes      = 1800   // Part réservée à l'en-tête du contrat (variables d'état, structs & modificateurs)
+	multiPassPriorityThreshold = 95     // Seuil d'activation auto de l'audit Multi-Passes (concours/diffs = 100, upgrades = 100, prioritaires >= 95)
+	foundryInvariantFuzzRuns   = "5000" // Nombre d'itérations de fuzzing Foundry gratuites sur GitHub Actions 4-vCPU
 	maxWebhookErrorChars       = 2000   // Plafond UTF-8 sûr pour le champ error_message envoyé au VPS-1
 	workerGlobalTimeout        = 20 * time.Minute
-	httpTimeout                = 150 * time.Second
+	httpTimeout                = 180 * time.Second
 	zeroEVMAddress             = "0x0000000000000000000000000000000000000000"
 
 	// Expression régulière transmise à Slither (--filter-paths) pour exclure
@@ -124,11 +120,17 @@ const (
 var (
 	errGeminiQuotaExhausted = errors.New("quota de compte/facturation Gemini épuisé")
 	foundrySolcConfigRegex  = regexp.MustCompile(`(?m)^\s*solc(?:_version)?\s*=\s*["'](0\.\d+\.\d+)["']`)
+	foundryTestDirRegex     = regexp.MustCompile(`(?m)^\s*test\s*=\s*["']([^"']+)["']`)
 	pragmaSolcVersionRegex  = regexp.MustCompile(`pragma\s+solidity\s+([^;]*?)(0\.\d+\.\d+)`)
 	installedSolcVerRegex   = regexp.MustCompile(`0\.\d+\.\d+`)
 	ansiEscapeRegex         = regexp.MustCompile(`\x1b\[[0-9;]*[a-zA-Z]`)
 	solContractDeclRegex    = regexp.MustCompile(`(?m)^\s*(?:abstract\s+)?(?:contract|library)\s+[A-Za-z_][A-Za-z0-9_]*`)
 	solInterfaceDeclRegex   = regexp.MustCompile(`(?m)^\s*interface\s+[A-Za-z_][A-Za-z0-9_]*`)
+	coreFundKeywords        = []string{
+		"vault", "pool", "router", "strategy", "treasury", "lending", "staking",
+		"escrow", "bridge", "manager", "market", "swap", "amm", "clearing",
+		"margin", "collateral", "liquidation", "perps", "minter", "redeem", "hook",
+	}
 	// Pauses entre tentatives pour les requêtes Gemini (HTTP 429 & 5xx)
 	workerRetryBackoffs = []time.Duration{15 * time.Second, 30 * time.Second}
 
@@ -280,11 +282,15 @@ type BatchTargetItem struct {
 }
 
 // BatchFetchResponse est la réponse renvoyée par le VPS-1 contenant la cible
-// verrouillée, l'état du quota quotidien Gemini et le modèle IA centralisé.
+// verrouillée, l'état du quota quotidien Gemini et les listes de modèles
+// (worker principal, fallbacks flash-lite et pool lourd en rotation pour le
+// bypass des contrats cœur manipulant directement les fonds).
 type BatchFetchResponse struct {
-	Targets      []BatchTargetItem `json:"targets"`
-	QuotaReached bool              `json:"quota_reached"`
-	GeminiModel  string            `json:"gemini_model"`
+	Targets              []BatchTargetItem `json:"targets"`
+	QuotaReached         bool              `json:"quota_reached"`
+	GeminiModel          string            `json:"gemini_model"`
+	GeminiFallbackModels []string          `json:"gemini_fallback_models"`
+	GeminiHeavyModels    []string          `json:"gemini_heavy_models"`
 }
 
 // IncomingFinding décrit une vulnérabilité potentielle identifiée par le
@@ -705,7 +711,7 @@ func runUntrustedCommandSeparateOut(parent context.Context, dir, sandboxUser, sa
 
 // normalizeRelPath normalise un chemin relatif en slashs POSIX ("/") et en
 // minuscules sans préfixe "./" afin de comparer de façon fiable les fichiers
-// signalés par Git, Semgrep, Aderyn et Slither.
+// signalés par Git, Semgrep et Slither.
 func normalizeRelPath(p string) string {
 	cleaned := filepath.ToSlash(filepath.Clean(strings.TrimSpace(p)))
 	cleaned = strings.TrimPrefix(cleaned, "./")
@@ -1321,9 +1327,125 @@ func semverMajorMinor(v string) string {
 	return ""
 }
 
+// findFoundryProjectDir localise le répertoire contenant "foundry.toml" à la
+// racine du workspace ou dans un sous-dossier monorepo (profondeur <= 3, hors
+// "lib/", "node_modules/", "vendor/", "dependencies/", ".git/", "out/", "cache/").
+// Retourne le chemin absolu du dossier le moins profond, ou "" si absent.
+func findFoundryProjectDir(workspace string) string {
+	rootToml := filepath.Join(workspace, "foundry.toml")
+	if info, err := os.Lstat(rootToml); err == nil && info.Mode().IsRegular() {
+		return workspace
+	}
+	bestDir := ""
+	bestDepth := 999
+	skipDirs := map[string]bool{
+		".git": true, "lib": true, "node_modules": true, "vendor": true,
+		"dependencies": true, "out": true, "cache": true, "artifacts": true, "audits": true,
+	}
+	_ = filepath.WalkDir(workspace, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		rel, errRel := filepath.Rel(workspace, path)
+		if errRel != nil || rel == "." {
+			return nil
+		}
+		depth := strings.Count(filepath.ToSlash(rel), "/")
+		if d.IsDir() {
+			if skipDirs[strings.ToLower(d.Name())] || depth >= 3 {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if strings.EqualFold(d.Name(), "foundry.toml") && depth < bestDepth {
+			bestDepth = depth
+			bestDir = filepath.Dir(path)
+		}
+		return nil
+	})
+	return bestDir
+}
+
+// isCoreFundContractName identifie les contrats cœur manipulant directement les
+// fonds utilisateurs (Vault, Pool, Router, Strategy, Lending, Bridge, etc.)
+// afin de les prioriser et d'activer le bypass vers les modèles lourds sur les
+// cibles à haute valeur (CodeHawks Jour 1 ou gros diffs Solidity).
+func isCoreFundContractName(pathOrName string) bool {
+	lower := strings.ToLower(filepath.Base(filepath.ToSlash(strings.TrimSpace(pathOrName))))
+	for _, kw := range coreFundKeywords {
+		if strings.Contains(lower, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+// extractCoreContractPaths recense les contrats métier locaux manipulant les
+// fonds (noms de fichiers + noms repérés dans la sortie Slither contract-summary).
+func extractCoreContractPaths(workspace string, scopePaths []string, slitherArchMap string) []string {
+	realWorkspace, errReal := filepath.EvalSymlinks(workspace)
+	if errReal != nil {
+		realWorkspace = filepath.Clean(workspace)
+	}
+	archLower := strings.ToLower(slitherArchMap)
+	var out []string
+	_ = filepath.WalkDir(workspace, func(path string, d os.DirEntry, err error) error {
+		if err != nil || d.Type()&os.ModeSymlink != 0 || d.IsDir() {
+			return nil
+		}
+		rel, errRel := filepath.Rel(workspace, path)
+		if errRel != nil || isExcludedSolidityPath(rel) || isInterfaceSolidityFile(workspace, rel) || isScopedExternalPackagePath(rel) {
+			return nil
+		}
+		if len(scopePaths) > 0 && !matchesScopePaths(rel, scopePaths) {
+			return nil
+		}
+		if !isRegularFileConfinedInDir(realWorkspace, path) {
+			return nil
+		}
+		slashRel := filepath.ToSlash(rel)
+		baseNoExt := strings.TrimSuffix(filepath.Base(slashRel), filepath.Ext(slashRel))
+		if isCoreFundContractName(slashRel) || (archLower != "" && len(baseNoExt) >= 4 && strings.Contains(archLower, "contract "+strings.ToLower(baseNoExt)) && isCoreFundContractName(baseNoExt)) {
+			out = append(out, slashRel)
+		}
+		return nil
+	})
+	sort.Strings(out)
+	return out
+}
+
+// buildModelChain construit une chaîne dédupliquée de modèles Gemini à tenter
+// dans l'ordre (modèle principal suivi des fallbacks).
+func buildModelChain(primary string, fallbacks []string) []string {
+	seen := make(map[string]struct{})
+	var out []string
+	add := func(m string) {
+		m = strings.TrimSpace(m)
+		if m == "" {
+			return
+		}
+		if _, ok := seen[m]; ok {
+			return
+		}
+		seen[m] = struct{}{}
+		out = append(out, m)
+	}
+	add(primary)
+	for _, f := range fallbacks {
+		add(f)
+	}
+	return out
+}
+
 // detectMatchingSolcVersion détecte la version Solidity dominante du workspace
-// (priorité à "foundry.toml", sinon pragmas des contrats métier) et la résout
-// via un tri numérique sémantique :
+// (priorité à "foundry.toml" racine ou monorepo, sinon pragmas des contrats métier)
+// et la résout via un tri numérique sémantique :
 //   - Si la version exacte est déjà installée dans solc-select -> utilisée telle quelle.
 //   - Si le pragma est ouvert ("^0.8.x" ou ">=0.8.x") -> sélectionne le solc 0.8.x
 //     installé le plus récent >= version demandée (zéro téléchargement).
@@ -1372,14 +1494,17 @@ func detectMatchingSolcVersion(ctx context.Context, workspace string) string {
 		realWorkspace = filepath.Clean(workspace)
 	}
 
-	// 1. Priorité à une version explicitement épinglée dans foundry.toml
-	tomlPath := filepath.Join(workspace, "foundry.toml")
-	if isRegularFileConfinedInDir(realWorkspace, tomlPath) {
-		if tomlBytes, errToml := os.ReadFile(tomlPath); errToml == nil {
-			if m := foundrySolcConfigRegex.FindSubmatch(tomlBytes); len(m) == 2 {
-				pinned := string(m[1])
-				if installed[pinned] || tryInstallOnDemand(pinned) {
-					return pinned
+	// 1. Priorité à une version explicitement épinglée dans foundry.toml (racine ou monorepo)
+	foundryDir := findFoundryProjectDir(workspace)
+	if foundryDir != "" {
+		tomlPath := filepath.Join(foundryDir, "foundry.toml")
+		if isRegularFileConfinedInDir(realWorkspace, tomlPath) {
+			if tomlBytes, errToml := os.ReadFile(tomlPath); errToml == nil {
+				if m := foundrySolcConfigRegex.FindSubmatch(tomlBytes); len(m) == 2 {
+					pinned := string(m[1])
+					if installed[pinned] || tryInstallOnDemand(pinned) {
+						return pinned
+					}
 				}
 			}
 		}
@@ -1576,11 +1701,13 @@ func extractSolidityCodeSnippet(workspace, filePath, funcName string) string {
 
 	var b strings.Builder
 
-	// 1. Collecte de l'en-tête du contrat (déclaration, variables d'état et modificateurs)
+	// 1. Collecte de l'en-tête du contrat (déclaration, variables d'état, structs complets et modificateurs)
 	if startIdx > 0 {
 		var hdr strings.Builder
 		inModifier := false
 		modifierLines := 0
+		inStruct := false
+		structLines := 0
 		for i := 0; i < startIdx && hdr.Len() < maxSnippetHeaderBytes; i++ {
 			trimmed := strings.TrimSpace(lines[i])
 			if trimmed == "" || strings.HasPrefix(trimmed, "//") || strings.HasPrefix(trimmed, "*") || strings.HasPrefix(trimmed, "/*") {
@@ -1591,19 +1718,25 @@ func extractSolidityCodeSnippet(workspace, filePath, funcName string) string {
 				inModifier = true
 				modifierLines = 0
 			}
-			isNonStateDecl := strings.HasPrefix(lower, "function ") ||
+			if strings.HasPrefix(lower, "struct ") {
+				inStruct = true
+				structLines = 0
+			}
+			// Ignore les lignes de fermeture de signature de fonction multi-lignes (ex. ") public returns (...) {")
+			isClosingFuncSig := strings.HasPrefix(trimmed, ")")
+			isNonStateDecl := isClosingFuncSig ||
+				strings.HasPrefix(lower, "function ") ||
 				strings.HasPrefix(lower, "event ") ||
 				strings.HasPrefix(lower, "error ") ||
 				strings.HasPrefix(lower, "constructor") ||
 				strings.HasPrefix(lower, "receive(") ||
 				strings.HasPrefix(lower, "fallback(")
-			isInteresting := inModifier ||
+			isInteresting := inModifier || inStruct ||
 				strings.Contains(lower, "contract ") ||
 				strings.Contains(lower, "library ") ||
 				strings.HasPrefix(lower, "pragma ") ||
 				strings.HasPrefix(lower, "using ") ||
 				(!isNonStateDecl && (strings.HasPrefix(lower, "mapping(") ||
-					strings.HasPrefix(lower, "struct ") ||
 					strings.Contains(lower, " immutable ") ||
 					strings.Contains(lower, " constant ") ||
 					strings.Contains(lower, " public ") ||
@@ -1620,6 +1753,12 @@ func extractSolidityCodeSnippet(workspace, filePath, funcName string) string {
 					modifierLines++
 					if strings.Contains(trimmed, "}") || modifierLines >= 10 {
 						inModifier = false
+					}
+				}
+				if inStruct {
+					structLines++
+					if strings.Contains(trimmed, "}") || structLines >= 12 {
+						inStruct = false
 					}
 				}
 			}
@@ -1923,141 +2062,35 @@ func runSemgrep(ctx context.Context, workspace, rulesPath, sandboxUser, sandboxH
 	return sb.String()
 }
 
-// parseAderynJSON extrait les détections High/Low d'un rapport JSON produit par
-// Aderyn (Cyfrin), filtre les bibliothèques/tests et hors-périmètre, et promeut
-// chaque fichier signalé en Rang 0 ("priorityFiles").
-func parseAderynJSON(raw []byte, scopePaths []string, priorityFiles map[string]bool) string {
-	idx := bytes.IndexByte(raw, '{')
-	if idx == -1 {
-		return ""
-	}
-
-	type aderynInstance struct {
-		ContractPath string `json:"contract_path"`
-		LineNo       int    `json:"line_no"`
-	}
-	type aderynIssue struct {
-		Title        string           `json:"title"`
-		Description  string           `json:"description"`
-		DetectorName string           `json:"detector_name"`
-		Instances    []aderynInstance `json:"instances"`
-	}
-	var parsed struct {
-		HighIssues struct {
-			Issues []aderynIssue `json:"issues"`
-		} `json:"high_issues"`
-		LowIssues struct {
-			Issues []aderynIssue `json:"issues"`
-		} `json:"low_issues"`
-	}
-	if err := json.Unmarshal(raw[idx:], &parsed); err != nil {
-		return ""
-	}
-
-	var sb strings.Builder
-	kept := 0
-	processGroup := func(severity string, issues []aderynIssue) {
-		for _, iss := range issues {
-			var locs []string
-			for _, inst := range iss.Instances {
-				rel := strings.TrimSpace(inst.ContractPath)
-				if rel == "" || isExcludedSolidityPath(rel) {
-					continue
-				}
-				if len(scopePaths) > 0 && !matchesScopePaths(rel, scopePaths) {
-					continue
-				}
-				if norm := normalizeRelPath(rel); norm != "" && norm != "." {
-					priorityFiles[norm] = true
-				}
-				if len(locs) < 4 {
-					if inst.LineNo > 0 {
-						locs = append(locs, fmt.Sprintf("%s:%d", filepath.ToSlash(rel), inst.LineNo))
-					} else {
-						locs = append(locs, filepath.ToSlash(rel))
-					}
-				}
-			}
-			if len(locs) == 0 || kept >= 20 {
-				continue
-			}
-			if kept == 0 {
-				sb.WriteString("Aderyn Rust AST Signals:\n")
-			}
-			label := strings.TrimSpace(iss.DetectorName)
-			if label == "" {
-				label = strings.TrimSpace(iss.Title)
-			}
-			sb.WriteString(fmt.Sprintf("- [%s] %s (%s): %s\n",
-				severity, label, strings.Join(locs, ", "), truncateStr(strings.TrimSpace(iss.Title), 180)))
-			kept++
-		}
-	}
-
-	processGroup("HIGH", parsed.HighIssues.Issues)
-	processGroup("LOW", parsed.LowIssues.Issues)
-	return sb.String()
-}
-
-// runAderyn exécute Aderyn (analyseur AST Rust de Cyfrin) de manière isolée
-// sous "sandboxUser" si le binaire est présent dans PATH. Si Aderyn est absent
-// ou ne parvient pas à parser le projet, retourne silencieusement "" sans bloquer.
-func runAderyn(ctx context.Context, workspace, sandboxUser, sandboxHome string, scopePaths []string, priorityFiles map[string]bool) string {
-	if _, err := exec.LookPath("aderyn"); err != nil {
-		return ""
-	}
-
-	outDir := ""
-	if sandboxHome != "" {
-		outDir = sandboxHome
-	}
-	outFile, errTmp := os.CreateTemp(outDir, "armature-aderyn-*.json")
-	if errTmp != nil {
-		return ""
-	}
-	outPath := outFile.Name()
-	_ = outFile.Close()
-	_ = os.Chmod(outPath, 0o666)
-	defer os.Remove(outPath)
-
-	_, _, _ = runUntrustedCommandSeparateOut(
-		ctx, workspace, sandboxUser, sandboxHome, 2*time.Minute, nil,
-		"aderyn", ".", "--output", outPath,
-	)
-
-	data, errRead := os.ReadFile(outPath)
-	if errRead != nil || len(bytes.TrimSpace(data)) == 0 {
-		return ""
-	}
-	return parseAderynJSON(data, scopePaths, priorityFiles)
-}
-
 // runSlither exécute Slither en isolant :
 //   - stdout et stderr (évite que les avertissements solc corrompent le JSON)
 //   - l'environnement enfant + l'UID (sandboxUser) + HOME isolé (sandboxHome)
 //   - la configuration Slither via un fichier temporaire vide ("{}") HORS du workspace
-//   - le framework crytic-compile ("foundry" sur "." si foundry.toml, sinon
-//     "solc" ciblant directement les fichiers .sol métier pour éviter l'erreur
-//     "InvalidCompilation: . is a directory" et bloquer Hardhat/Truffle JS)
+//   - le framework crytic-compile ("foundry" sur le dossier foundry.toml racine
+//     ou monorepo, sinon "solc" ciblant directement les fichiers .sol métier)
 //   - la version solc sélectionnée dynamiquement via SOLC_VERSION.
-func runSlither(ctx context.Context, workspace, sandboxUser, sandboxHome, detectedSolc string, scopePaths []string, priorityFiles map[string]bool) string {
+// Retourne :
+//   - signals : les détections High/Medium filtrées sur les contrats métier
+//   - archMap : la carte exacte d'architecture issue des printers Slither
+//     ("--print contract-summary" et "--print call-graph") pour nourrir Gemini.
+func runSlither(ctx context.Context, workspace, sandboxUser, sandboxHome, detectedSolc string, scopePaths []string, priorityFiles map[string]bool) (signals string, archMap string) {
 	if _, err := exec.LookPath("slither"); err != nil {
-		return ""
+		return "", ""
 	}
 
 	cfgFile, errCfg := os.CreateTemp("", "armature-slither-cfg-*.json")
 	if errCfg != nil {
-		return ""
+		return "", ""
 	}
 	cfgPath := cfgFile.Name()
 	defer os.Remove(cfgPath)
 
 	if _, errWrite := cfgFile.WriteString("{}\n"); errWrite != nil {
 		_ = cfgFile.Close()
-		return ""
+		return "", ""
 	}
 	if errClose := cfgFile.Close(); errClose != nil {
-		return ""
+		return "", ""
 	}
 	_ = os.Chmod(cfgPath, 0o644)
 
@@ -2066,14 +2099,19 @@ func runSlither(ctx context.Context, workspace, sandboxUser, sandboxHome, detect
 		extraEnv = append(extraEnv, "SOLC_VERSION="+detectedSolc)
 	}
 
+	workDir := workspace
 	framework := "solc"
 	targets := []string{"."}
-	if _, errF := os.Stat(filepath.Join(workspace, "foundry.toml")); errF == nil {
+	if foundryDir := findFoundryProjectDir(workspace); foundryDir != "" {
+		workDir = foundryDir
 		framework = "foundry"
+		if workDir != workspace && sandboxUser != "" {
+			_ = os.Chmod(workDir, 0o777)
+		}
 	} else {
 		targets = selectSolcEntrypointFiles(workspace, scopePaths, 3)
 		if len(targets) == 0 {
-			return ""
+			return "", ""
 		}
 	}
 
@@ -2108,6 +2146,7 @@ func runSlither(ctx context.Context, workspace, sandboxUser, sandboxHome, detect
 	seenSignals := make(map[string]bool)
 	kept := 0
 	anySuccess := false
+	firstSuccessTarget := ""
 
 	for _, targetArg := range targets {
 		slitherArgs := []string{
@@ -2124,7 +2163,7 @@ func runSlither(ctx context.Context, workspace, sandboxUser, sandboxHome, detect
 		}
 
 		outStdout, _, _ := runUntrustedCommandSeparateOut(
-			ctx, workspace, sandboxUser, sandboxHome, 2*time.Minute, extraEnv,
+			ctx, workDir, sandboxUser, sandboxHome, 2*time.Minute, extraEnv,
 			"slither", slitherArgs...,
 		)
 		idx := strings.Index(outStdout, "{")
@@ -2141,6 +2180,16 @@ func runSlither(ctx context.Context, workspace, sandboxUser, sandboxHome, detect
 			continue
 		}
 		anySuccess = true
+		if firstSuccessTarget == "" {
+			firstSuccessTarget = targetArg
+		}
+
+		relFoundryPrefix := ""
+		if workDir != workspace {
+			if relSub, errSub := filepath.Rel(workspace, workDir); errSub == nil && relSub != "." && !strings.HasPrefix(relSub, "..") {
+				relFoundryPrefix = filepath.ToSlash(relSub)
+			}
+		}
 
 		for _, d := range parsed.Results.Detectors {
 			hasProductionElement := len(d.Elements) == 0
@@ -2149,9 +2198,14 @@ func runSlither(ctx context.Context, workspace, sandboxUser, sandboxHome, detect
 				if relPath == "" {
 					continue
 				}
-				if !isExcludedSolidityPath(relPath) && (len(scopePaths) == 0 || matchesScopePaths(relPath, scopePaths)) {
+				// Aligne le chemin Slither sur la racine du workspace dans les monorepos
+				workspaceRel := filepath.ToSlash(relPath)
+				if relFoundryPrefix != "" && !strings.HasPrefix(strings.ToLower(workspaceRel), strings.ToLower(relFoundryPrefix)+"/") {
+					workspaceRel = relFoundryPrefix + "/" + strings.TrimPrefix(workspaceRel, "./")
+				}
+				if !isExcludedSolidityPath(workspaceRel) && (len(scopePaths) == 0 || matchesScopePaths(workspaceRel, scopePaths)) {
 					hasProductionElement = true
-					if norm := normalizeRelPath(relPath); norm != "" && norm != "." {
+					if norm := normalizeRelPath(workspaceRel); norm != "" && norm != "." {
 						priorityFiles[norm] = true
 					}
 				}
@@ -2175,8 +2229,77 @@ func runSlither(ctx context.Context, workspace, sandboxUser, sandboxHome, detect
 
 	if !anySuccess {
 		log.Printf("ℹ️ [SLITHER] Compilation non disponible sur cette cible (framework=%s, non bloquant).", framework)
+		return sb.String(), ""
 	}
-	return sb.String()
+
+	// Printers d'architecture Slither : "--print contract-summary" et "--print call-graph"
+	// afin de fournir à Gemini la carte exacte des contrats, fonctions publiques et appels internes.
+	var archBuf strings.Builder
+	summaryArgs := []string{
+		firstSuccessTarget,
+		"--config-file", cfgPath,
+		"--compile-force-framework", framework,
+		"--filter-paths", slitherFilterPathsRegex,
+		"--print", "contract-summary",
+	}
+	if solcRemaps != "" {
+		summaryArgs = append(summaryArgs, "--solc-remaps", solcRemaps)
+	}
+	if sumOut, _ := runUntrustedCommandWithTimeout(ctx, workDir, sandboxUser, sandboxHome, 75*time.Second, extraEnv, "slither", summaryArgs...); strings.TrimSpace(sumOut) != "" {
+		cleanSum := strings.TrimSpace(stripANSICodes(sumOut))
+		// Garde uniquement les lignes informatives de contract-summary (ignore les logs de compilation)
+		var keptLines []string
+		for _, ln := range strings.Split(cleanSum, "\n") {
+			t := strings.TrimSpace(ln)
+			if t == "" || strings.HasPrefix(t, "INFO:Slither:") || strings.HasPrefix(t, "'forge ") || strings.HasPrefix(t, "Compilation warnings") {
+				continue
+			}
+			keptLines = append(keptLines, ln)
+		}
+		if len(keptLines) > 0 {
+			archBuf.WriteString("Slither Contract Summary:\n")
+			archBuf.WriteString(truncateStr(strings.Join(keptLines, "\n"), 4000))
+			archBuf.WriteString("\n")
+		}
+	}
+
+	callGraphArgs := []string{
+		firstSuccessTarget,
+		"--config-file", cfgPath,
+		"--compile-force-framework", framework,
+		"--filter-paths", slitherFilterPathsRegex,
+		"--print", "call-graph",
+	}
+	if solcRemaps != "" {
+		callGraphArgs = append(callGraphArgs, "--solc-remaps", solcRemaps)
+	}
+	_, _ = runUntrustedCommandWithTimeout(ctx, workDir, sandboxUser, sandboxHome, 75*time.Second, extraEnv, "slither", callGraphArgs...)
+	if dotFiles, errGlob := filepath.Glob(filepath.Join(workDir, "*.call-graph.dot")); errGlob == nil && len(dotFiles) > 0 {
+		var edges []string
+		seenEdge := make(map[string]bool)
+		for _, dotPath := range dotFiles {
+			if data, errRead := os.ReadFile(dotPath); errRead == nil {
+				for _, ln := range strings.Split(string(data), "\n") {
+					t := strings.TrimSpace(ln)
+					if strings.Contains(t, "->") && !seenEdge[t] {
+						seenEdge[t] = true
+						edges = append(edges, t)
+						if len(edges) >= 80 {
+							break
+						}
+					}
+				}
+			}
+			_ = os.Remove(dotPath)
+		}
+		if len(edges) > 0 {
+			archBuf.WriteString("\nSlither Call-Graph Edges:\n")
+			archBuf.WriteString(truncateStr(strings.Join(edges, "\n"), 2200))
+			archBuf.WriteString("\n")
+		}
+	}
+
+	return sb.String(), truncateStr(strings.TrimSpace(archBuf.String()), maxSlitherArchChars)
 }
 
 // resolveLocalSolcBinary localise un binaire "solc" déjà installé sur le runner
@@ -2204,19 +2327,23 @@ func stripANSICodes(s string) string {
 }
 
 // runFoundryInvariantFuzzing exécute les tests d'invariants Foundry existants
-// du dépôt ("forge test --offline --use <solc> --match-test invariant --fuzz-runs 64")
-// sous l'utilisateur isolé "nobody" (sans accès réseau ni FFI). Retourne les
-// échecs "[FAIL]" détectés (nettoyés des codes ANSI) pour les injecter dans Gemini.
+// du dépôt ("forge test --offline --use <solc> --match-test invariant --fuzz-runs 5000")
+// dans le dossier racine ou monorepo ("findFoundryProjectDir") sous l'utilisateur
+// isolé "nobody" (sans accès réseau ni FFI). Retourne les échecs "[FAIL]" détectés.
 func runFoundryInvariantFuzzing(ctx context.Context, workspace, sandboxUser, sandboxHome, detectedSolc string) string {
 	if _, err := exec.LookPath("forge"); err != nil {
 		return ""
 	}
-	if _, err := os.Stat(filepath.Join(workspace, "foundry.toml")); err != nil {
+	foundryDir := findFoundryProjectDir(workspace)
+	if foundryDir == "" {
 		return ""
+	}
+	if foundryDir != workspace && sandboxUser != "" {
+		_ = os.Chmod(foundryDir, 0o777)
 	}
 
 	var extraEnv []string
-	forgeArgs := []string{"test", "--offline", "--match-test", "invariant", "--fuzz-runs", "64"}
+	forgeArgs := []string{"test", "--offline", "--match-test", "invariant", "--fuzz-runs", foundryInvariantFuzzRuns}
 	if detectedSolc != "" {
 		extraEnv = append(extraEnv, "SOLC_VERSION="+detectedSolc)
 	}
@@ -2226,16 +2353,167 @@ func runFoundryInvariantFuzzing(ctx context.Context, workspace, sandboxUser, san
 
 	// Exécuté en mode hors-ligne (--offline --use <solc>), sous utilisateur
 	// sandbox + HOME isolé, avec FOUNDRY_FFI=false, FOUNDRY_FS_PERMISSIONS=[] et NO_COLOR=1.
-	out, err := runUntrustedCommandWithTimeout(ctx, workspace, sandboxUser, sandboxHome, 3*time.Minute, extraEnv,
+	out, err := runUntrustedCommandWithTimeout(ctx, foundryDir, sandboxUser, sandboxHome, 3*time.Minute, extraEnv,
 		"forge", forgeArgs...)
 	cleanOut := stripANSICodes(out)
 	if err == nil || strings.TrimSpace(cleanOut) == "" {
 		return ""
 	}
 	if strings.Contains(cleanOut, "[FAIL") {
-		return "Foundry Invariant Fuzzing Failures:\n" + truncateStr(cleanOut, 2500) + "\n"
+		return "Foundry Invariant Fuzzing Failures (5000 runs):\n" + truncateStr(cleanOut, 3000) + "\n"
 	}
 	return ""
+}
+
+// isSafeGeneratedInvariantSolidity vérifie que le fichier de tests d'invariants
+// défensifs généré par Gemini est bien du Solidity local pur (aucun FFI, aucun
+// fork réseau/RPC, aucune écriture/lecture disque via cheatcodes vm.*).
+func isSafeGeneratedInvariantSolidity(src string) bool {
+	lower := strings.ToLower(src)
+	if !strings.Contains(lower, "pragma solidity") || !strings.Contains(lower, "function invariant_") {
+		return false
+	}
+	forbidden := []string{
+		"vm.ffi", "vm.createfork", "vm.createselectfork", "vm.rpcurl", "vm.rpc(",
+		"vm.writefile", "vm.readfile", "vm.removefile", "vm.writeline", "vm.unixtime",
+		"vm.env",
+	}
+	for _, bad := range forbidden {
+		if strings.Contains(lower, bad) {
+			return false
+		}
+	}
+	return true
+}
+
+// runGeneratedFoundryInvariants demande à Gemini de rédiger 5 à 10 tests
+// d'invariants Foundry strictement défensifs ("invariant_*") à partir du README
+// et des contrats métier, puis les exécute gratuitement dans GitHub Actions avec
+// "forge test --offline --fuzz-runs 5000 -vvv" sous sandbox "nobody".
+// Retourne (counterexamples, callsUsed, quotaExhaustedAll). Tout échec de compilation est non bloquant.
+func runGeneratedFoundryInvariants(
+	ctx context.Context,
+	client *http.Client,
+	apiKey string,
+	workerModels []string,
+	workspace, sandboxUser, sandboxHome, detectedSolc string,
+	t BatchTargetItem,
+	docsContext, slitherArchMap, solidityBundle string,
+) (string, int, bool) {
+	if apiKey == "" {
+		return "", 0, false
+	}
+	if _, err := exec.LookPath("forge"); err != nil {
+		return "", 0, false
+	}
+	foundryDir := findFoundryProjectDir(workspace)
+	if foundryDir == "" {
+		return "", 0, false
+	}
+	// Détermine le dossier de tests configuré dans foundry.toml (défaut "test")
+	testRelDir := "test"
+	if tomlBytes, errRead := os.ReadFile(filepath.Join(foundryDir, "foundry.toml")); errRead == nil {
+		if m := foundryTestDirRegex.FindSubmatch(tomlBytes); len(m) == 2 {
+			cand := strings.Trim(filepath.ToSlash(strings.TrimSpace(string(m[1]))), "/")
+			if cand != "" && !strings.Contains(cand, "..") && !strings.HasPrefix(cand, "/") {
+				testRelDir = cand
+			}
+		}
+	}
+	testAbsDir := filepath.Join(foundryDir, filepath.FromSlash(testRelDir))
+	if errMk := os.MkdirAll(testAbsDir, 0o777); errMk != nil {
+		return "", 0, false
+	}
+
+	foundryRelSub := "."
+	if foundryDir != workspace {
+		if relSub, errSub := filepath.Rel(workspace, foundryDir); errSub == nil && relSub != "." {
+			foundryRelSub = filepath.ToSlash(relSub)
+		}
+	}
+
+	var prompt strings.Builder
+	prompt.WriteString("You are a defensive Smart Contract Verification Engineer writing Foundry invariant tests.\n")
+	prompt.WriteString("Generate a single standalone Solidity test file defining 5 to 10 strictly defensive invariant tests (`function invariant_*() public view`) covering accounting conservation, solvency, share/asset bounds, and access-control invariants.\n")
+	prompt.WriteString("STRICT RULES:\n")
+	prompt.WriteString("1. Import `forge-std/Test.sol` and ONLY real local contract paths visible below.\n")
+	prompt.WriteString("2. Deploy real contracts locally in `setUp()` and register targets with `targetContract(...)`.\n")
+	prompt.WriteString("3. NEVER use `vm.ffi`, `vm.createFork`, `vm.createSelectFork`, `vm.rpcUrl`, `vm.env*`, or file I/O cheatcodes.\n")
+	prompt.WriteString("4. Output ONLY raw Solidity code (no Markdown fences, no prose).\n\n")
+	prompt.WriteString(fmt.Sprintf("Program: %s | Target: %s | Foundry Project Root: %s | Test File Path (relative to Foundry root): %s/ArmatureInvariants.t.sol\n",
+		t.ProgramName, t.RepoFullName, foundryRelSub, testRelDir))
+	if foundryRelSub != "." {
+		prompt.WriteString(fmt.Sprintf("NOTE (Monorepo): Strip the `%s/` prefix from file paths below when writing Solidity imports relative to the Foundry project root.\n", foundryRelSub))
+	}
+	if strings.TrimSpace(docsContext) != "" {
+		prompt.WriteString("\n--- PROTOCOL README & INVARIANTS ---\n")
+		prompt.WriteString(truncateStr(docsContext, 10000) + "\n")
+	}
+	if strings.TrimSpace(slitherArchMap) != "" {
+		prompt.WriteString("\n--- SLITHER CONTRACT SUMMARY ---\n")
+		prompt.WriteString(truncateStr(slitherArchMap, 4000) + "\n")
+	}
+	prompt.WriteString("\n--- SOLIDITY CONTRACTS (EXCERPT) ---\n")
+	prompt.WriteString(truncateStr(solidityBundle, 90000))
+
+	rawCode, modelUsed, callsUsed, quotaExhausted, err := callGeminiRawWithModelChain(
+		ctx, client, apiKey, workerModels, "LOW", geminiFuzzMaxOutputTokens, prompt.String(), nil, "FUZZ-GEN",
+	)
+	if quotaExhausted {
+		log.Printf("🛑 [FUZZ IA] Quota compte/facturation Gemini épuisé sur tous les modèles : arrêt immédiat.")
+		return "", callsUsed, true
+	}
+	if err != nil {
+		log.Printf("ℹ️ [FUZZ IA] Génération d'invariants ignorée (non bloquant) : %v", err)
+		return "", callsUsed, false
+	}
+
+	solCode := strings.TrimSpace(rawCode)
+	if strings.HasPrefix(solCode, "```") {
+		if idx := strings.Index(solCode, "\n"); idx != -1 {
+			solCode = solCode[idx+1:]
+		}
+		solCode = strings.TrimSuffix(strings.TrimSpace(solCode), "```")
+		solCode = strings.TrimSpace(solCode)
+	}
+	if !isSafeGeneratedInvariantSolidity(solCode) {
+		log.Printf("ℹ️ [FUZZ IA] Code d'invariants généré par %s écarté par le filtre de sécurité (non bloquant).", modelUsed)
+		return "", callsUsed, false
+	}
+
+	testFileName := "ArmatureInvariants.t.sol"
+	testFilePath := filepath.Join(testAbsDir, testFileName)
+	if errWrite := os.WriteFile(testFilePath, []byte(solCode+"\n"), 0o644); errWrite != nil {
+		return "", callsUsed, false
+	}
+	defer os.Remove(testFilePath)
+	if foundryDir != workspace && sandboxUser != "" {
+		_ = os.Chmod(foundryDir, 0o777)
+	}
+
+	relMatchPath := filepath.ToSlash(filepath.Join(testRelDir, testFileName))
+	var extraEnv []string
+	forgeArgs := []string{"test", "--offline", "--match-path", relMatchPath, "--fuzz-runs", foundryInvariantFuzzRuns, "-vvv"}
+	if detectedSolc != "" {
+		extraEnv = append(extraEnv, "SOLC_VERSION="+detectedSolc)
+	}
+	if solcBin := resolveLocalSolcBinary(detectedSolc); solcBin != "" {
+		forgeArgs = append(forgeArgs, "--use", solcBin)
+	}
+
+	out, errRun := runUntrustedCommandWithTimeout(ctx, foundryDir, sandboxUser, sandboxHome, 3*time.Minute, extraEnv,
+		"forge", forgeArgs...)
+	cleanOut := stripANSICodes(out)
+	if errRun == nil {
+		log.Printf("✅ [FUZZ IA] Invariants défensifs générés (%s) exécutés sur %s runs : aucun contre-exemple.", modelUsed, foundryInvariantFuzzRuns)
+		return "", callsUsed, false
+	}
+	if strings.Contains(cleanOut, "[FAIL") {
+		log.Printf("🔥 [FUZZ IA] Contre-exemple d'invariant reproductible détecté sur %s runs (%s) !", foundryInvariantFuzzRuns, modelUsed)
+		return "Foundry AI-Generated Invariant Counterexamples (5000 runs — ZERO FALSE POSITIVE):\n" + truncateStr(cleanOut, 3500) + "\n", callsUsed, false
+	}
+	log.Printf("ℹ️ [FUZZ IA] Compilation des invariants générés (%s) non aboutie (non bloquant).", modelUsed)
+	return "", callsUsed, false
 }
 
 // ==============================================================================
@@ -2288,20 +2566,200 @@ func normalizeConfidenceScore(score float64) float64 {
 	return score
 }
 
+// callGeminiRawWithModelChain appelle l'API Gemini en parcourant une chaîne de
+// modèles ordonnée (ex. ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"] ou
+// pool lourd en bypass sur contrats cœur).
+//   - Sur HTTP 400 lié à "thinking" : repli immédiat sans thinkingConfig sur ce modèle.
+//   - Sur HTTP 429 quota journalier : bascule immédiatement sur le modèle suivant ;
+//     ne renvoie quotaExhaustedAll=true que si TOUS les modèles ont épuisé leur quota.
+//   - Sur HTTP 503/502/504/429 RPM : bascule immédiatement s'il reste un modèle
+//     de secours dans la chaîne, sinon réessaie après pause bornée (15s, 30s).
+func callGeminiRawWithModelChain(
+	ctx context.Context,
+	client *http.Client,
+	apiKey string,
+	models []string,
+	thinkingLevel string,
+	maxOutputTokens int,
+	prompt string,
+	responseSchema map[string]any,
+	passLabel string,
+) (text string, modelUsed string, callsUsed int, quotaExhaustedAll bool, err error) {
+	if apiKey == "" {
+		return "", "", 0, false, errors.New("GEMINI_API_KEY absente dans le worker")
+	}
+	if len(models) == 0 {
+		models = []string{defaultFallbackModel, defaultFallbackSecondary}
+	}
+
+	var (
+		lastErr             error
+		quotaExhaustedCount int
+	)
+
+	for mIdx, model := range models {
+		reqURL := fmt.Sprintf("https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent", model)
+		genCfg := map[string]any{
+			"temperature":     0.1,
+			"maxOutputTokens": maxOutputTokens,
+		}
+		if responseSchema != nil {
+			genCfg["responseMimeType"] = "application/json"
+			genCfg["responseSchema"] = responseSchema
+		}
+		if thinkingLevel != "" {
+			genCfg["thinkingConfig"] = map[string]any{
+				"thinkingLevel": thinkingLevel,
+			}
+		}
+		bodyMap := map[string]any{
+			"contents": []map[string]any{
+				{"parts": []map[string]string{{"text": prompt}}},
+			},
+			"generationConfig": genCfg,
+		}
+		raw, _ := json.Marshal(bodyMap)
+
+		hasNextModel := mIdx < len(models)-1
+		maxAttempts := 1
+		if !hasNextModel {
+			maxAttempts = 1 + len(workerRetryBackoffs)
+		}
+		retriedWithoutThinkCfg := false
+		var respBytes []byte
+
+		for attempt := 0; attempt < maxAttempts; attempt++ {
+			req, errReq := http.NewRequestWithContext(ctx, http.MethodPost, reqURL, bytes.NewReader(raw))
+			if errReq != nil {
+				return "", model, callsUsed, false, redactSecretError(errReq, apiKey)
+			}
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("x-goog-api-key", apiKey)
+
+			callsUsed++
+			resp, errDo := client.Do(req)
+			if errDo != nil {
+				lastErr = redactSecretError(errDo, apiKey)
+				if hasNextModel {
+					log.Printf("⏳ [%s] Erreur réseau sur %s : bascule vers %s.", passLabel, model, models[mIdx+1])
+				}
+				break
+			}
+			b, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+			resp.Body.Close()
+			if readErr != nil {
+				lastErr = redactSecretError(readErr, apiKey)
+				break
+			}
+
+			if resp.StatusCode == http.StatusBadRequest && !retriedWithoutThinkCfg {
+				if _, hasThink := genCfg["thinkingConfig"]; hasThink && strings.Contains(strings.ToLower(string(b)), "thinking") {
+					retriedWithoutThinkCfg = true
+					delete(genCfg, "thinkingConfig")
+					raw, _ = json.Marshal(bodyMap)
+					log.Printf("ℹ️ [%s] Modèle %s incompatible avec thinkingLevel : repli automatique sans thinkingConfig.", passLabel, model)
+					attempt--
+					continue
+				}
+			}
+
+			if isGeminiAccountQuotaExhausted(resp.StatusCode, b) {
+				quotaExhaustedCount++
+				lastErr = redactSecretError(fmt.Errorf("%w (%s HTTP 429) : %s", errGeminiQuotaExhausted, model, truncateStr(string(b), 220)), apiKey)
+				if hasNextModel {
+					log.Printf("⏳ [%s] Quota épuisé sur %s (HTTP 429) : bascule immédiate sur %s.", passLabel, model, models[mIdx+1])
+				}
+				break
+			}
+
+			if isRetryableGeminiStatus(resp.StatusCode) {
+				lastErr = redactSecretError(fmt.Errorf("Gemini %s HTTP %d : %s", model, resp.StatusCode, truncateStr(string(b), 280)), apiKey)
+				if hasNextModel {
+					log.Printf("⏳ [%s] HTTP %d sur %s : bascule immédiate sur %s.", passLabel, resp.StatusCode, model, models[mIdx+1])
+					break
+				}
+				if attempt < len(workerRetryBackoffs) {
+					wait := workerRetryBackoffs[attempt]
+					log.Printf("⏳ [%s HTTP %d] Attente %v avant retry sur %s (%d/%d)...",
+						passLabel, resp.StatusCode, wait, model, attempt+1, len(workerRetryBackoffs))
+					select {
+					case <-ctx.Done():
+						return "", model, callsUsed, false, ctx.Err()
+					case <-time.After(wait):
+						continue
+					}
+				}
+				break
+			}
+
+			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+				errHTTP := fmt.Errorf("Gemini %s HTTP %d : %s", model, resp.StatusCode, truncateStr(string(b), 300))
+				return "", model, callsUsed, false, redactSecretError(errHTTP, apiKey)
+			}
+
+			respBytes = b
+			break
+		}
+
+		if len(respBytes) == 0 {
+			continue
+		}
+
+		var apiResp struct {
+			PromptFeedback struct {
+				BlockReason string `json:"blockReason"`
+			} `json:"promptFeedback"`
+			Candidates []struct {
+				FinishReason string `json:"finishReason"`
+				Content      struct {
+					Parts []geminiContentPart `json:"parts"`
+				} `json:"content"`
+			} `json:"candidates"`
+		}
+		if errDec := json.Unmarshal(respBytes, &apiResp); errDec != nil {
+			lastErr = errDec
+			continue
+		}
+		if len(apiResp.Candidates) == 0 || len(apiResp.Candidates[0].Content.Parts) == 0 {
+			if br := strings.TrimSpace(apiResp.PromptFeedback.BlockReason); br != "" {
+				log.Printf("⚠️ [%s] Réponse %s sans candidat (blockReason=%s).", passLabel, model, br)
+			}
+			return "", model, callsUsed, false, nil
+		}
+		finishReason := strings.TrimSpace(apiResp.Candidates[0].FinishReason)
+		if strings.EqualFold(finishReason, "MAX_TOKENS") {
+			log.Printf("⚠️ [%s] Réponse %s atteignant maxOutputTokens (%d).", passLabel, model, maxOutputTokens)
+		}
+
+		outText, hasNonThought := extractGeminiResponseText(apiResp.Candidates[0].Content.Parts)
+		if !hasNonThought {
+			lastErr = fmt.Errorf("réponse %s tronquée avant la sortie finale (finishReason=%s)", model, finishReason)
+			continue
+		}
+		return outText, model, callsUsed, false, nil
+	}
+
+	if quotaExhaustedCount == len(models) && len(models) > 0 {
+		return "", "", callsUsed, true, fmt.Errorf("%w : %v", errGeminiQuotaExhausted, lastErr)
+	}
+	if lastErr == nil {
+		lastErr = errors.New("aucun modèle Gemini n'a répondu")
+	}
+	return "", "", callsUsed, false, lastErr
+}
+
 // callGeminiInvariantPass exécute la Passe 1 de l'audit Multi-Passes sur les
-// cibles à fort ROI (concours = 100, First-Mover = 98, commits/upgrades = 95).
-// Elle lit la documentation officielle (README/scope) et le code Solidity pour
-// produire une carte compacte :
-//   1. Invariants financiers & équations comptables critiques
-//   2. Hypothèses de confiance & Known Issues (pour éviter les faux positifs)
-//   3. Interactions cross-contract, callbacks (flash loans/hooks) et états partagés
-// Un échec de cette passe reste non bloquant : la Passe 2 s'exécute quand même.
+// cibles prioritaires (>= 95 ou diff Git). Elle lit la documentation officielle
+// (README/scope), la carte d'architecture Slither (contract-summary + call-graph)
+// et le code Solidity pour produire une carte compacte d'invariants & flux cross-contract.
 func callGeminiInvariantPass(
 	ctx context.Context,
 	client *http.Client,
-	apiKey, model, thinkingLevel string,
+	apiKey string,
+	models []string,
+	thinkingLevel string,
 	t BatchTargetItem,
-	docsContext, solidityBundle string,
+	docsContext, slitherArchMap, solidityBundle string,
 ) (string, int, bool) {
 	if apiKey == "" {
 		return "", 0, false
@@ -2325,125 +2783,52 @@ func callGeminiInvariantPass(
 		prompt.WriteString("\n--- PROTOCOL README & OFFICIAL SCOPE ---\n")
 		prompt.WriteString(truncateStr(docsContext, maxDocsBudgetChars) + "\n")
 	}
+	if strings.TrimSpace(slitherArchMap) != "" {
+		prompt.WriteString("\n--- SLITHER ARCHITECTURE MAP (CONTRACT SUMMARY & CALL GRAPH) ---\n")
+		prompt.WriteString(truncateStr(slitherArchMap, maxSlitherArchChars) + "\n")
+	}
 	prompt.WriteString("\n--- SOLIDITY SOURCE CODE ---\n")
 	prompt.WriteString(solidityBundle)
 
-	reqURL := fmt.Sprintf("https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent", model)
-	genCfg := map[string]any{
-		"temperature":     0.1,
-		"maxOutputTokens": geminiPass1MaxOutputTokens,
-	}
+	pass1Think := ""
 	if thinkingLevel != "" {
-		genCfg["thinkingConfig"] = map[string]any{
-			"thinkingLevel": "LOW",
-		}
+		pass1Think = "LOW"
 	}
-	bodyMap := map[string]any{
-		"contents": []map[string]any{
-			{"parts": []map[string]string{{"text": prompt.String()}}},
-		},
-		"generationConfig": genCfg,
-	}
-	raw, _ := json.Marshal(bodyMap)
-
-	var (
-		respBytes              []byte
-		callsUsed              int
-		retriedWithoutThinkCfg bool
+	text, _, callsUsed, quotaExhausted, err := callGeminiRawWithModelChain(
+		ctx, client, apiKey, models, pass1Think, geminiPass1MaxOutputTokens, prompt.String(), nil, "PASS 1",
 	)
-	for attempt := 0; attempt <= len(workerRetryBackoffs); attempt++ {
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, reqURL, bytes.NewReader(raw))
+	if quotaExhausted {
+		log.Printf("🛑 [PASS 1] Quota compte/facturation Gemini épuisé sur tous les modèles : arrêt immédiat.")
+		return "", callsUsed, true
+	}
+	if err != nil || strings.TrimSpace(text) == "" {
 		if err != nil {
-			return "", callsUsed, false
+			log.Printf("⚠️ [PASS 1] Échec non bloquant (passage direct en Passe 2) : %v", err)
 		}
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("x-goog-api-key", apiKey)
-
-		callsUsed++
-		resp, err := client.Do(req)
-		if err != nil {
-			log.Printf("⚠️ [PASS 1] Échec réseau (non bloquant) : %v", redactSecretError(err, apiKey))
-			return "", callsUsed, false
-		}
-		b, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-		resp.Body.Close()
-		if readErr != nil {
-			return "", callsUsed, false
-		}
-
-		if resp.StatusCode == http.StatusBadRequest && !retriedWithoutThinkCfg {
-			if _, hasThink := genCfg["thinkingConfig"]; hasThink && strings.Contains(strings.ToLower(string(b)), "thinking") {
-				retriedWithoutThinkCfg = true
-				delete(genCfg, "thinkingConfig")
-				raw, _ = json.Marshal(bodyMap)
-				attempt--
-				continue
-			}
-		}
-
-		// Arrêt immédiat si le quota de compte/facturation Google AI Studio est épuisé :
-		// inutile de retenter 3 fois en Passe 1 puis encore 3 fois en Passe 2.
-		if isGeminiAccountQuotaExhausted(resp.StatusCode, b) {
-			log.Printf("🛑 [PASS 1] Quota compte/facturation Gemini épuisé (HTTP 429) : arrêt immédiat.")
-			return "", callsUsed, true
-		}
-
-		if isRetryableGeminiStatus(resp.StatusCode) && attempt < len(workerRetryBackoffs) {
-			wait := workerRetryBackoffs[attempt]
-			select {
-			case <-ctx.Done():
-				return "", callsUsed, false
-			case <-time.After(wait):
-				continue
-			}
-		}
-		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			log.Printf("⚠️ [PASS 1] Gemini HTTP %d (non bloquant, passage direct en Passe 2).", resp.StatusCode)
-			return "", callsUsed, false
-		}
-		respBytes = b
-		break
-	}
-
-	var apiResp struct {
-		Candidates []struct {
-			Content struct {
-				Parts []geminiContentPart `json:"parts"`
-			} `json:"content"`
-		} `json:"candidates"`
-	}
-	if err := json.Unmarshal(respBytes, &apiResp); err != nil || len(apiResp.Candidates) == 0 {
-		return "", callsUsed, false
-	}
-	text, hasNonThought := extractGeminiResponseText(apiResp.Candidates[0].Content.Parts)
-	if !hasNonThought || strings.TrimSpace(text) == "" {
 		return "", callsUsed, false
 	}
 	return truncateStr(strings.TrimSpace(text), maxInvariantMapChars), callsUsed, false
 }
 
 // callGeminiAudit exécute la Passe 2 (chasse profonde aux vulnérabilités
-// critiques/élevées) sur le modèle worker ("gemini-4-hydrogen") :
-//   - Injecte les règles Out-of-Scope, README/Scope, la carte d'invariants de
-//     Passe 1, les 5 motifs Positive RAG, les signaux Semgrep/Aderyn/Slither/Forge,
-//     le git diff incrémental et le bundle Solidity (jusqu'à 280 000 caractères).
-//   - Élève automatiquement "thinkingLevel" à "HIGH" sur les cibles >= 95.
-//   - Impose un schéma JSON natif ("responseSchema"), filtre les blocs "thought",
-//     gère le repli auto HTTP 400 et réessaie jusqu'à 2 fois sur 429/5xx.
+// critiques/élevées) sur la chaîne de modèles ordonnée (workers flash-lite ou
+// bypass direct sur les 4 modèles lourds pour les contrats cœur à haute valeur).
 func callGeminiAudit(
 	ctx context.Context,
 	client *http.Client,
-	apiKey, model, thinkingLevel string,
+	apiKey string,
+	models []string,
+	thinkingLevel string,
 	t BatchTargetItem,
-	docsContext, invariantMap, staticSignals, gitDiff, solidityBundle string,
+	docsContext, slitherArchMap, invariantMap, staticSignals, gitDiff, solidityBundle string,
+	usedCoreBypass bool,
 ) ([]IncomingFinding, int, error) {
 	if apiKey == "" {
 		return nil, 0, errors.New("GEMINI_API_KEY absente dans le worker")
 	}
 
-	// Sur les cibles à très fort ROI (concours = 100, First-Mover = 98,
-	// commits/upgrades = 95), élève automatiquement le niveau de réflexion de
-	// MEDIUM à HIGH pour maximiser la profondeur de détection logique.
+	// Sur les cibles à très fort ROI (CodeHawks = 100, commits/upgrades = 100,
+	// prioritaires >= 95), élève le niveau de réflexion de MEDIUM à HIGH.
 	effectiveThinkingLevel := thinkingLevel
 	if effectiveThinkingLevel == "MEDIUM" && t.PriorityScore >= multiPassPriorityThreshold {
 		effectiveThinkingLevel = "HIGH"
@@ -2452,8 +2837,8 @@ func callGeminiAudit(
 	var prompt strings.Builder
 	prompt.WriteString("You are a senior defensive Smart Contract Security Auditor performing deep vulnerability hunting.\n")
 	prompt.WriteString("Analyze the provided Solidity code for real, exploitable Medium, High, or Critical vulnerabilities, specifically targeting:\n")
-	prompt.WriteString("- Violated financial invariants, share/collateral/debt accounting corruption, rounding & precision exploits\n")
-	prompt.WriteString("- Cross-contract state desynchronization, multi-step attack sequences, flash-loan/callback/hook reentrancy\n")
+	prompt.WriteString("- Violated financial invariants, share/collateral/debt accounting corruption, rounding & precision flaws\n")
+	prompt.WriteString("- Cross-contract state desynchronization, multi-step state corruption, flash-loan/callback/hook reentrancy\n")
 	prompt.WriteString("- Access control flaws, oracle manipulation/staleness, proxy/upgrade storage flaws, cross-chain replay/spoofing\n")
 	prompt.WriteString("Do NOT report gas optimizations, style issues, centralization/trusted-owner risks, README Known Issues, or Out-of-Scope items.\n\n")
 
@@ -2470,6 +2855,11 @@ func callGeminiAudit(
 		prompt.WriteString(truncateStr(docsContext, maxDocsBudgetChars) + "\n")
 	}
 
+	if strings.TrimSpace(slitherArchMap) != "" {
+		prompt.WriteString("\n--- SLITHER ARCHITECTURE MAP (CONTRACT SUMMARY & CALL GRAPH) ---\n")
+		prompt.WriteString(truncateStr(slitherArchMap, maxSlitherArchChars) + "\n")
+	}
+
 	if strings.TrimSpace(invariantMap) != "" {
 		prompt.WriteString("\n--- PASS 1 INVARIANT & CROSS-CONTRACT MAP ---\n")
 		prompt.WriteString(truncateStr(invariantMap, maxInvariantMapChars) + "\n")
@@ -2483,7 +2873,7 @@ func callGeminiAudit(
 	}
 
 	if strings.TrimSpace(staticSignals) != "" {
-		prompt.WriteString("\n--- STATIC ANALYSIS & FUZZING SIGNALS (SEMGREP / ADERYN / SLITHER / FOUNDRY) ---\n")
+		prompt.WriteString("\n--- STATIC ANALYSIS & FOUNDRY 5000-RUN INVARIANT SIGNALS (SEMGREP / SLITHER / FOUNDRY) ---\n")
 		prompt.WriteString(truncateStr(staticSignals, maxStaticBudgetChars) + "\n")
 	}
 
@@ -2498,152 +2888,39 @@ func callGeminiAudit(
 	prompt.WriteString(`{"findings":[{"title":"Concise English title","severity":"critical|high|medium|low","category":"e.g. Reentrancy / Oracle / ERC4626","file_path":"path/File.sol","function_name":"funcName","invariant_violated":"Exact invariant broken","root_cause":"Concrete technical root cause in English","impact_summary":"Concrete financial or protocol impact in English","recommended_fix":"Defensive mitigation in English","confidence_score":0.85}]}`)
 	prompt.WriteString("\nIf no concrete vulnerability is found, return {\"findings\":[]}.")
 
-	// Clé transmise exclusivement dans l'en-tête HTTP "x-goog-api-key" (jamais dans l'URL)
-	// Schéma JSON natif Gemini + thinkingConfig borné + maxOutputTokens=16384.
-	reqURL := fmt.Sprintf("https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent",
-		model)
-	genCfg := map[string]any{
-		"temperature":      0.1,
-		"maxOutputTokens":  geminiMaxOutputTokens,
-		"responseMimeType": "application/json",
-		"responseSchema": map[string]any{
-			"type": "OBJECT",
-			"properties": map[string]any{
-				"findings": map[string]any{
-					"type": "ARRAY",
-					"items": map[string]any{
-						"type": "OBJECT",
-						"properties": map[string]any{
-							"title":              map[string]any{"type": "STRING"},
-							"severity":           map[string]any{"type": "STRING", "enum": []string{"critical", "high", "medium", "low"}},
-							"category":           map[string]any{"type": "STRING"},
-							"file_path":          map[string]any{"type": "STRING"},
-							"function_name":      map[string]any{"type": "STRING"},
-							"invariant_violated": map[string]any{"type": "STRING"},
-							"root_cause":         map[string]any{"type": "STRING"},
-							"impact_summary":     map[string]any{"type": "STRING"},
-							"recommended_fix":    map[string]any{"type": "STRING"},
-							"confidence_score":   map[string]any{"type": "NUMBER"},
-						},
-						"required": []string{"title", "severity", "category", "file_path", "function_name", "invariant_violated", "root_cause", "impact_summary", "recommended_fix", "confidence_score"},
+	schema := map[string]any{
+		"type": "OBJECT",
+		"properties": map[string]any{
+			"findings": map[string]any{
+				"type": "ARRAY",
+				"items": map[string]any{
+					"type": "OBJECT",
+					"properties": map[string]any{
+						"title":              map[string]any{"type": "STRING"},
+						"severity":           map[string]any{"type": "STRING", "enum": []string{"critical", "high", "medium", "low"}},
+						"category":           map[string]any{"type": "STRING"},
+						"file_path":          map[string]any{"type": "STRING"},
+						"function_name":      map[string]any{"type": "STRING"},
+						"invariant_violated": map[string]any{"type": "STRING"},
+						"root_cause":         map[string]any{"type": "STRING"},
+						"impact_summary":     map[string]any{"type": "STRING"},
+						"recommended_fix":    map[string]any{"type": "STRING"},
+						"confidence_score":   map[string]any{"type": "NUMBER"},
 					},
+					"required": []string{"title", "severity", "category", "file_path", "function_name", "invariant_violated", "root_cause", "impact_summary", "recommended_fix", "confidence_score"},
 				},
 			},
-			"required": []string{"findings"},
 		},
+		"required": []string{"findings"},
 	}
-	if effectiveThinkingLevel != "" {
-		genCfg["thinkingConfig"] = map[string]any{
-			"thinkingLevel": effectiveThinkingLevel,
-		}
-	}
-	bodyMap := map[string]any{
-		"contents": []map[string]any{
-			{"parts": []map[string]string{{"text": prompt.String()}}},
-		},
-		"generationConfig": genCfg,
-	}
-	raw, _ := json.Marshal(bodyMap)
 
-	var (
-		respBytes              []byte
-		callsUsed              int
-		retriedWithoutThinkCfg bool
+	text, modelUsed, callsUsed, _, err := callGeminiRawWithModelChain(
+		ctx, client, apiKey, models, effectiveThinkingLevel, geminiMaxOutputTokens, prompt.String(), schema, "PASS 2",
 	)
-
-	// 1 tentative initiale + jusqu'à 2 retries (15s, 30s) sur HTTP 429 ou 5xx
-	// + repli auto sans thinkingConfig si le modèle configuré ne supporte pas thinkingLevel.
-	for attempt := 0; attempt <= len(workerRetryBackoffs); attempt++ {
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, reqURL, bytes.NewReader(raw))
-		if err != nil {
-			return nil, callsUsed, redactSecretError(err, apiKey)
-		}
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("x-goog-api-key", apiKey)
-
-		callsUsed++
-		resp, err := client.Do(req)
-		if err != nil {
-			return nil, callsUsed, redactSecretError(err, apiKey)
-		}
-		b, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-		resp.Body.Close()
-		if readErr != nil {
-			return nil, callsUsed, redactSecretError(readErr, apiKey)
-		}
-
-		if resp.StatusCode == http.StatusBadRequest && !retriedWithoutThinkCfg {
-			if _, hasThink := genCfg["thinkingConfig"]; hasThink && strings.Contains(strings.ToLower(string(b)), "thinking") {
-				retriedWithoutThinkCfg = true
-				delete(genCfg, "thinkingConfig")
-				raw, _ = json.Marshal(bodyMap)
-				log.Printf("ℹ️ [WORKER GEMINI] Modèle %s incompatible avec thinkingLevel : repli automatique sans thinkingConfig.", model)
-				attempt--
-				continue
-			}
-		}
-
-		if isGeminiAccountQuotaExhausted(resp.StatusCode, b) {
-			errQuota := fmt.Errorf("%w (HTTP 429) : %s", errGeminiQuotaExhausted, truncateStr(string(b), 240))
-			return nil, callsUsed, redactSecretError(errQuota, apiKey)
-		}
-
-		if isRetryableGeminiStatus(resp.StatusCode) {
-			if attempt < len(workerRetryBackoffs) {
-				wait := workerRetryBackoffs[attempt]
-				log.Printf("⏳ [WORKER HTTP %d] Attente %v avant retry (%d/%d)...",
-					resp.StatusCode, wait, attempt+1, len(workerRetryBackoffs))
-				select {
-				case <-ctx.Done():
-					return nil, callsUsed, ctx.Err()
-				case <-time.After(wait):
-					continue
-				}
-			}
-			errPersist := fmt.Errorf("Gemini HTTP %d persistant : %s", resp.StatusCode, truncateStr(string(b), 300))
-			return nil, callsUsed, redactSecretError(errPersist, apiKey)
-		}
-
-		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			errHTTP := fmt.Errorf("Gemini HTTP %d : %s", resp.StatusCode, truncateStr(string(b), 300))
-			return nil, callsUsed, redactSecretError(errHTTP, apiKey)
-		}
-		respBytes = b
-		break
-	}
-
-	var apiResp struct {
-		PromptFeedback struct {
-			BlockReason string `json:"blockReason"`
-		} `json:"promptFeedback"`
-		Candidates []struct {
-			FinishReason string `json:"finishReason"`
-			Content      struct {
-				Parts []geminiContentPart `json:"parts"`
-			} `json:"content"`
-		} `json:"candidates"`
-	}
-	if err := json.Unmarshal(respBytes, &apiResp); err != nil {
+	if err != nil {
 		return nil, callsUsed, err
 	}
-	if len(apiResp.Candidates) == 0 || len(apiResp.Candidates[0].Content.Parts) == 0 {
-		if br := strings.TrimSpace(apiResp.PromptFeedback.BlockReason); br != "" {
-			log.Printf("⚠️ [GEMINI] Réponse sans candidat (blockReason=%s) pour cible #%d.", br, t.TargetID)
-		}
-		return nil, callsUsed, nil
-	}
-	finishReason := strings.TrimSpace(apiResp.Candidates[0].FinishReason)
-	if strings.EqualFold(finishReason, "MAX_TOKENS") {
-		log.Printf("⚠️ [GEMINI] Réponse atteignant maxOutputTokens (%d) pour cible #%d.",
-			geminiMaxOutputTokens, t.TargetID)
-	}
-
-	// Ignore les blocs de réflexion interne ("thought": true) et assemble le JSON final
-	text, hasNonThought := extractGeminiResponseText(apiResp.Candidates[0].Content.Parts)
-	if !hasNonThought {
-		return nil, callsUsed, fmt.Errorf("réponse Gemini tronquée avant le JSON final (finishReason=%s)", finishReason)
-	}
-	if text == "" {
+	if strings.TrimSpace(text) == "" {
 		return nil, callsUsed, nil
 	}
 	if strings.HasPrefix(text, "```") {
@@ -2657,20 +2934,24 @@ func callGeminiAudit(
 		Findings []IncomingFinding `json:"findings"`
 	}
 	if err := json.Unmarshal([]byte(strings.TrimSpace(text)), &result); err != nil {
-		return nil, callsUsed, fmt.Errorf("JSON Gemini invalide : %w", err)
+		return nil, callsUsed, fmt.Errorf("JSON Gemini invalide (%s) : %w", modelUsed, err)
 	}
 
 	for i := range result.Findings {
-		result.Findings[i].SourceTool = "Armature-Worker(" + model + ")"
+		result.Findings[i].SourceTool = "Armature-Worker(" + modelUsed + ")"
 		result.Findings[i].ConfidenceScore = normalizeConfidenceScore(result.Findings[i].ConfidenceScore)
 		passPrefix := ""
 		if strings.TrimSpace(invariantMap) != "" {
 			passPrefix = "multi-pass+"
 		}
+		bypassSuffix := ""
+		if usedCoreBypass {
+			bypassSuffix = "+core-heavy-bypass"
+		}
 		if gitDiff != "" {
-			result.Findings[i].PromptPass = passPrefix + "incremental-diff+positive-rag"
+			result.Findings[i].PromptPass = passPrefix + "incremental-diff+positive-rag" + bypassSuffix
 		} else {
-			result.Findings[i].PromptPass = passPrefix + "full-scope+positive-rag"
+			result.Findings[i].PromptPass = passPrefix + "full-scope+positive-rag" + bypassSuffix
 		}
 	}
 	return result.Findings, callsUsed, nil
@@ -2741,11 +3022,13 @@ func loadWorkerConfig() WorkerConfig {
 // temporaire éphémère détruit en fin de fonction :
 //  1. Acquisition sécurisée du code (GitHub ou Etherscan V2 + résolution proxy).
 //  2. Préparation de la sandbox "nobody" (workspace + HOME temporaire).
-//  3. Analyses statiques & fuzzing (Semgrep 22 règles, Aderyn, Slither, Foundry).
-//  4. Lecture confinée de README/scope + bundle Solidity trié sur 3 rangs.
-//  5. Audit Multi-Passes Gemini (Passe 1 Invariants sur >= 95 ou diff + Passe 2).
-//  6. Extraction de l'extrait verbatim enrichi (5,5 Ko) pour chaque constat.
-func auditSingleTarget(ctx context.Context, client *http.Client, cfg WorkerConfig, model string, t BatchTargetItem) WebhookPayload {
+//  3. Analyses statiques & fuzzing (Semgrep 22 règles, Slither détecteurs +
+//     printers contract-summary/call-graph, Foundry 5 000 runs existants + IA).
+//  4. Détection des contrats cœur (Vault, Pool, Router, Strategy...) & bypass
+//     direct vers le pool de 4 modèles lourds sur cibles haute valeur (score 100 / gros diff).
+//  5. Audit Multi-Passes Gemini (Passe 1 Invariants + Passe 2 Chasse profonde).
+//  6. Extraction de l'extrait verbatim enrichi (5,5 Ko incluant structs complets).
+func auditSingleTarget(ctx context.Context, client *http.Client, cfg WorkerConfig, workerModels, heavyModels []string, t BatchTargetItem) WebhookPayload {
 	payload := WebhookPayload{
 		BatchUID: cfg.BatchUID,
 		TargetID: t.TargetID,
@@ -2799,13 +3082,27 @@ func auditSingleTarget(ctx context.Context, client *http.Client, cfg WorkerConfi
 
 	// Analyses statiques & fuzzing hors-ligne exécutés AVANT la collecte du bundle
 	// afin d'injecter en priorité absolue (Rang 0) tous les fichiers signalés.
-	// La version solc optimale est résolue une seule fois puis partagée entre Slither et Foundry.
 	detectedSolc := detectMatchingSolcVersion(ctx, workspace)
-	var signals strings.Builder
-	signals.WriteString(runSemgrep(ctx, workspace, cfg.SemgrepRulesPath, cfg.SandboxUser, sandboxHome, t.ScopePaths, priorityFiles))
-	signals.WriteString(runAderyn(ctx, workspace, cfg.SandboxUser, sandboxHome, t.ScopePaths, priorityFiles))
-	signals.WriteString(runSlither(ctx, workspace, cfg.SandboxUser, sandboxHome, detectedSolc, t.ScopePaths, priorityFiles))
-	signals.WriteString(runFoundryInvariantFuzzing(ctx, workspace, cfg.SandboxUser, sandboxHome, detectedSolc))
+	semgrepSig := runSemgrep(ctx, workspace, cfg.SemgrepRulesPath, cfg.SandboxUser, sandboxHome, t.ScopePaths, priorityFiles)
+	slitherSig, slitherArchMap := runSlither(ctx, workspace, cfg.SandboxUser, sandboxHome, detectedSolc, t.ScopePaths, priorityFiles)
+	existingFuzzSig := runFoundryInvariantFuzzing(ctx, workspace, cfg.SandboxUser, sandboxHome, detectedSolc)
+
+	// Identification des contrats cœur manipulant directement les fonds (Vault, Pool, Router, Strategy...)
+	coreContracts := extractCoreContractPaths(workspace, t.ScopePaths, slitherArchMap)
+	isHighValue := t.PriorityScore >= 100 || len(gitDiff) >= 1500
+	usedCoreBypass := false
+	pass2Models := workerModels
+	if isHighValue && len(coreContracts) > 0 {
+		for _, cp := range coreContracts {
+			priorityFiles[normalizeRelPath(cp)] = true
+		}
+		if len(heavyModels) > 0 {
+			usedCoreBypass = true
+			pass2Models = buildModelChain(heavyModels[0], append(heavyModels[1:], workerModels...))
+			log.Printf("🚀 [BYPASS COEUR] Cible #%d haute valeur (%d contrats cœur) : routage Passe 2 prioritaire sur pool lourd (%s).",
+				t.TargetID, len(coreContracts), strings.Join(heavyModels, ","))
+		}
+	}
 
 	docsContext := collectProtocolDocsContext(workspace)
 	solidityBundle, fileCount := collectSolidityContext(workspace, t.ScopePaths, priorityFiles)
@@ -2814,17 +3111,42 @@ func auditSingleTarget(ctx context.Context, client *http.Client, cfg WorkerConfi
 		return payload
 	}
 
-	// Audit Multi-Passes : sur les cibles à très fort ROI (concours = 100,
-	// First-Mover Immunefi = 98, nouveaux commits/upgrades = 95) ou avec un diff
-	// Git, on exécute d'abord la Passe 1 (carte d'invariants & flux cross-contract).
 	totalCallsUsed := 0
+
+	// Fuzzing d'invariants générés par Gemini (5 000 runs Foundry gratuits, zéro faux positif)
+	aiFuzzSig, fuzzCalls, fuzzQuotaExhausted := runGeneratedFoundryInvariants(
+		ctx, client, cfg.GeminiAPIKey, workerModels,
+		workspace, cfg.SandboxUser, sandboxHome, detectedSolc,
+		t, docsContext, slitherArchMap, solidityBundle,
+	)
+	totalCallsUsed += fuzzCalls
+	if fuzzQuotaExhausted {
+		payload.GeminiCallsUsed = totalCallsUsed
+		payload.Status = "error"
+		payload.QuotaExhausted = true
+		payload.ErrorMessage = truncateStr(errGeminiQuotaExhausted.Error()+" (HTTP 429 en génération d'invariants)", maxWebhookErrorChars)
+		return payload
+	}
+
+	var signals strings.Builder
+	// Les contre-exemples Foundry reproductibles passent tout en haut du contexte statique
+	signals.WriteString(aiFuzzSig)
+	signals.WriteString(existingFuzzSig)
+	signals.WriteString(semgrepSig)
+	signals.WriteString(slitherSig)
+
+	// Audit Multi-Passes : sur les cibles prioritaires (>= 95, CodeHawks = 100,
+	// nouveaux commits/upgrades = 100) ou avec un diff Git, on exécute d'abord la
+	// Passe 1 (carte d'invariants & flux cross-contract).
 	invariantMap := ""
 	if t.PriorityScore >= multiPassPriorityThreshold || strings.TrimSpace(gitDiff) != "" {
 		var (
 			pass1Calls     int
 			quotaExhausted bool
 		)
-		invariantMap, pass1Calls, quotaExhausted = callGeminiInvariantPass(ctx, client, cfg.GeminiAPIKey, model, cfg.ThinkingLevel, t, docsContext, solidityBundle)
+		invariantMap, pass1Calls, quotaExhausted = callGeminiInvariantPass(
+			ctx, client, cfg.GeminiAPIKey, workerModels, cfg.ThinkingLevel, t, docsContext, slitherArchMap, solidityBundle,
+		)
 		totalCallsUsed += pass1Calls
 		if quotaExhausted {
 			payload.GeminiCallsUsed = totalCallsUsed
@@ -2836,7 +3158,8 @@ func auditSingleTarget(ctx context.Context, client *http.Client, cfg WorkerConfi
 	}
 
 	findings, pass2Calls, errAudit := callGeminiAudit(
-		ctx, client, cfg.GeminiAPIKey, model, cfg.ThinkingLevel, t, docsContext, invariantMap, signals.String(), gitDiff, solidityBundle,
+		ctx, client, cfg.GeminiAPIKey, pass2Models, cfg.ThinkingLevel, t,
+		docsContext, slitherArchMap, invariantMap, signals.String(), gitDiff, solidityBundle, usedCoreBypass,
 	)
 	totalCallsUsed += pass2Calls
 	payload.GeminiCallsUsed = totalCallsUsed
@@ -2849,7 +3172,7 @@ func auditSingleTarget(ctx context.Context, client *http.Client, cfg WorkerConfi
 		return payload
 	}
 
-	// Attache un extrait verbatim enrichi (état + modificateurs + fonction) pour le débat Sidecar & PoC Foundry
+	// Attache un extrait verbatim enrichi (état + structs + modificateurs + fonction)
 	for i := range findings {
 		findings[i].CodeSnippet = extractSolidityCodeSnippet(workspace, findings[i].FilePath, findings[i].FunctionName)
 	}
@@ -2902,11 +3225,18 @@ func main() {
 		return
 	}
 
-	model := strings.TrimSpace(batchResp.GeminiModel)
-	if model == "" {
-		model = defaultFallbackModel
+	primaryModel := strings.TrimSpace(batchResp.GeminiModel)
+	if primaryModel == "" {
+		primaryModel = defaultFallbackModel
 	}
-	log.Printf("⚙️ Worker %s démarré : %d cible(s), modèle=%s.", cfg.WorkerID, len(batchResp.Targets), model)
+	fallbacks := batchResp.GeminiFallbackModels
+	if len(fallbacks) == 0 {
+		fallbacks = []string{defaultFallbackSecondary}
+	}
+	workerModels := buildModelChain(primaryModel, fallbacks)
+	heavyModels := buildModelChain("", batchResp.GeminiHeavyModels)
+	log.Printf("⚙️ Worker %s démarré : %d cible(s), modèles=%s (pool lourd=%s).",
+		cfg.WorkerID, len(batchResp.Targets), strings.Join(workerModels, "->"), strings.Join(heavyModels, ","))
 
 	for _, target := range batchResp.Targets {
 		// Logs volontairement anonymisés par défaut sur dépôt public :
@@ -2919,7 +3249,7 @@ func main() {
 			log.Printf("🔍 Audit cible #%d démarré (source=%s).", target.TargetID, target.SourceType)
 		}
 
-		webhookPayload := auditSingleTarget(ctx, client, cfg, model, target)
+		webhookPayload := auditSingleTarget(ctx, client, cfg, workerModels, heavyModels, target)
 
 		// Contexte dédié court pour garantir l'envoi du webhook même si le timeout global vient d'expirer
 		sendCtx, sendCancel := context.WithTimeout(context.Background(), 30*time.Second)

@@ -23,8 +23,10 @@
 //      locaux (hors interfaces et dépendances "@openzeppelin/").
 //   6. TestCollectProtocolDocsContext :
 //      Vérifie la lecture confinée de README.md et scope.txt pour l'audit Multi-Passes.
-//   7. TestParseAderynJSON :
-//      Vérifie le filtrage par périmètre et la promotion Rang 0 des signaux Aderyn.
+//   7. TestFindFoundryProjectDirAndCoreContracts :
+//      Vérifie la détection monorepo de "foundry.toml", l'isolation des contrats
+//      cœur manipulant les fonds, la validation de sécurité des invariants Foundry
+//      générés par IA et le chaînage dédupliqué des modèles Gemini.
 // ==============================================================================
 
 package main
@@ -71,6 +73,10 @@ func TestExtractSolidityCodeSnippetAndRemappings(t *testing.T) {
 pragma solidity ^0.8.24;
 
 contract Vault {
+    struct Position {
+        uint256 assets;
+        uint256 shares;
+    }
     mapping(address => uint256) public balances;
     address public immutable admin;
 
@@ -79,8 +85,10 @@ contract Vault {
         _;
     }
 
-    function deposit() public payable {
-        balances[msg.sender] += msg.value;
+    function deposit(
+        uint256 amt
+    ) public payable {
+        balances[msg.sender] += amt + msg.value;
     }
 
     function withdraw(uint256 amount) external {
@@ -103,7 +111,10 @@ contract Vault {
 		t.Fatalf("expected contract state & modifiers header in enriched snippet, got:\n%s", snippet)
 	}
 	headerPart := strings.Split(snippet, "// [Target Function]")[0]
-	if strings.Contains(headerPart, "function deposit()") {
+	if !strings.Contains(headerPart, "struct Position {") || !strings.Contains(headerPart, "uint256 shares;") {
+		t.Fatalf("expected complete struct body in state header, got:\n%s", headerPart)
+	}
+	if strings.Contains(headerPart, "function deposit") || strings.Contains(headerPart, ") public payable {") {
 		t.Fatalf("unrelated function signature leaked into state/modifiers header:\n%s", headerPart)
 	}
 
@@ -200,45 +211,44 @@ func TestCollectProtocolDocsContext(t *testing.T) {
 	}
 }
 
-// TestParseAderynJSON vérifie le parsing des alertes High/Low Aderyn, le rejet
-// des fichiers de test ou hors périmètre et la promotion Rang 0 des fichiers touchés.
-func TestParseAderynJSON(t *testing.T) {
-	raw := []byte(`{
-		"high_issues": {
-			"issues": [
-				{
-					"title": "Arbitrary transferFrom",
-					"detector_name": "arbitrary-transfer-from",
-					"instances": [
-						{"contract_path": "src/Vault.sol", "line_no": 42},
-						{"contract_path": "test/Vault.t.sol", "line_no": 10}
-					]
-				}
-			]
-		},
-		"low_issues": {
-			"issues": [
-				{
-					"title": "Centralization Risk",
-					"detector_name": "centralization-risk",
-					"instances": [
-						{"contract_path": "src/other/Excluded.sol", "line_no": 8}
-					]
-				}
-			]
-		}
-	}`)
+// TestFindFoundryProjectDirAndCoreContracts vérifie la détection monorepo de
+// "foundry.toml", l'identification des contrats cœur manipulant les fonds,
+// le garde-fou anti-FFI/RPC des invariants générés et la déduplication des modèles.
+func TestFindFoundryProjectDirAndCoreContracts(t *testing.T) {
+	dir := t.TempDir()
+	sub := filepath.Join(dir, "packages", "contracts")
+	_ = os.MkdirAll(filepath.Join(sub, "src"), 0o755)
+	_ = os.MkdirAll(filepath.Join(dir, "lib", "nested"), 0o755)
+	_ = os.WriteFile(filepath.Join(sub, "foundry.toml"), []byte("[profile.default]\nsolc = \"0.8.28\"\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "lib", "nested", "foundry.toml"), []byte("[profile.default]\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(sub, "src", "CoreVault.sol"), []byte("contract CoreVault {}"), 0o644)
+	_ = os.WriteFile(filepath.Join(sub, "src", "MathHelper.sol"), []byte("library MathHelper {}"), 0o644)
 
-	priority := make(map[string]bool)
-	out := parseAderynJSON(raw, []string{"src/Vault.sol"}, priority)
-	if !strings.Contains(out, "Aderyn Rust AST Signals:") || !strings.Contains(out, "arbitrary-transfer-from (src/Vault.sol:42)") {
-		t.Fatalf("unexpected Aderyn parsed output:\n%s", out)
+	if got := findFoundryProjectDir(dir); got != sub {
+		t.Fatalf("expected monorepo foundry dir %q, got %q", sub, got)
 	}
-	if strings.Contains(out, "Vault.t.sol") || strings.Contains(out, "Excluded.sol") {
-		t.Fatalf("excluded or out-of-scope file leaked into Aderyn output:\n%s", out)
+
+	cores := extractCoreContractPaths(dir, nil, "")
+	if len(cores) != 1 || cores[0] != "packages/contracts/src/CoreVault.sol" {
+		t.Fatalf("expected only CoreVault.sol as core fund contract, got %v", cores)
 	}
-	if !priority["src/vault.sol"] {
-		t.Fatalf("expected src/vault.sol promoted to priorityFiles, got %+v", priority)
+
+	safeSol := "pragma solidity ^0.8.24;\ncontract ArmatureInvariants { function invariant_solvency() public view {} }"
+	if !isSafeGeneratedInvariantSolidity(safeSol) {
+		t.Fatal("expected safe invariant solidity to pass")
+	}
+	unsafeSol := "pragma solidity ^0.8.24;\ncontract ArmatureInvariants { function invariant_x() public { vm.ffi(cmd); } }"
+	if isSafeGeneratedInvariantSolidity(unsafeSol) {
+		t.Fatal("expected vm.ffi invariant solidity to be rejected")
+	}
+	unsafeEnvSol := "pragma solidity ^0.8.24;\ncontract ArmatureInvariants { function invariant_x() public { vm.envString(\"SECRET\"); } }"
+	if isSafeGeneratedInvariantSolidity(unsafeEnvSol) {
+		t.Fatal("expected vm.envString invariant solidity to be rejected")
+	}
+
+	chain := buildModelChain("gemini-3.5-flash-lite", []string{"gemini-3.1-flash-lite", "gemini-3.5-flash-lite"})
+	if len(chain) != 2 || chain[0] != "gemini-3.5-flash-lite" || chain[1] != "gemini-3.1-flash-lite" {
+		t.Fatalf("unexpected model chain: %v", chain)
 	}
 }
 

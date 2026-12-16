@@ -18,18 +18,21 @@
 #
 # OUTILS INSTALLÉS SUR LE RUNNER 4-VCPU (ISOLATION D'UID "SANDBOX_USER=nobody") :
 #   1. Go 1.27.4           : compile "audit-worker/audit_runner.go" (< 2s).
-#   2. Foundry (stable)    : fuzzing hors-ligne des invariants ("forge test --offline").
+#   2. Foundry (stable)    : fuzzing hors-ligne 5 000 runs ("forge test --offline
+#                            --fuzz-runs 5000") sur les invariants du dépôt ET
+#                            sur 5 à 10 invariants défensifs générés par Gemini.
 #   3. Semgrep             : applique et valide ("--validate") les 22 règles DeFi
 #                            de "semgrep-rules.yml".
-#   4. Slither + solc      : analyse statique Solidity multi-versions (0.8.19
-#                            à 0.8.30 + installation à la demande) avec détection
-#                            sémantique unique partagée entre Slither et Foundry.
-#                            (Note : Cyfrin ayant archivé Aderyn et retiré ses
-#                            binaires GitHub Releases, le support optionnel reste
-#                            inactif sans ralentir le runner.)
-#   6. Audit Multi-Passes  : Gemini 4 Hydrogen lit README.md/scope.txt, cartographie
-#                            les invariants & flux cross-contract (Passe 1) puis
-#                            recherche les failles critiques/élevées (Passe 2).
+#   4. Slither + solc      : détecteurs High/Medium + printers d'architecture
+#                            ("--print contract-summary" et "--print call-graph")
+#                            multi-versions solc (0.8.19 à 0.8.30 + install à la
+#                            demande) avec détection monorepo foundry.toml.
+#                            (Aderyn est définitivement retiré — archivé nov. 2026.)
+#   5. Audit Multi-Modèles : Workers rapides "gemini-3.5-flash-lite" -> fallback
+#                            "gemini-3.1-flash-lite" (1 000 appels/jour gratuits),
+#                            + bypass direct vers le pool de 4 modèles lourds sur
+#                            les contrats cœur (Vault, Pool, Router, Strategy...)
+#                            des cibles à haute valeur (CodeHawks Jour 1 / diffs).
 #
 # SECRETS REQUIS DANS "armature-public" (Settings -> Secrets -> Actions) :
 #   - VPS_API_URL           : ex. https://armature.drx.tn
