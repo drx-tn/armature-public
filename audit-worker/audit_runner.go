@@ -3061,6 +3061,15 @@ func callGeminiRawWithModelChain(
 				break
 			}
 
+			if resp.StatusCode == http.StatusNotFound {
+				lastErr = redactSecretError(fmt.Errorf("Gemini %s HTTP 404 (modèle introuvable/déprécié) : %s", model, truncateStr(string(b), 240)), apiKey)
+				if hasNextModel {
+					log.Printf("⚠️ [%s] Modèle %s introuvable (HTTP 404) : bascule immédiate sur %s.", passLabel, model, models[mIdx+1])
+					break
+				}
+				return "", model, callsUsed, false, lastErr
+			}
+
 			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 				errHTTP := fmt.Errorf("Gemini %s HTTP %d : %s", model, resp.StatusCode, truncateStr(string(b), 300))
 				return "", model, callsUsed, false, redactSecretError(errHTTP, apiKey)
