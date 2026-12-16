@@ -15,8 +15,8 @@
 #     secondes, même si "forge build" échoue.
 #   - Ses détections servent de « signaux forts » qui placent les fichiers
 #     concernés en Rang 0 et orientent l'audit Multi-Passes de Gemini
-#     ("gemini-4-hydrogen") afin qu'il vérifie le contexte réel et élimine
-#     les faux positifs.
+#     ("gemini-3.5-flash-lite" / pool lourd) afin qu'il vérifie le contexte
+#     réel et élimine les faux positifs.
 #
 # LES 22 RÈGLES CIBLÉES DEFI :
 #    1. armature-tx-origin-auth                 : Authentification via tx.origin
@@ -74,7 +74,9 @@ rules:
       Low-level call/delegatecall/staticcall return value is ignored. A silent
       failure can corrupt accounting or leave funds locked.
     pattern-either:
-      - pattern: '$TARGET.call{...}(...);'
+      - patterns:
+          - pattern: '$TARGET.call{...}(...)'
+          - pattern-not-regex: '=\s*[^;\n]*\.call\s*\{'
       - pattern: '$TARGET.call(...);'
       - pattern: '$TARGET.delegatecall(...);'
       - pattern: '$TARGET.staticcall(...);'
