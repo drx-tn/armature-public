@@ -28,8 +28,9 @@
 #                            multi-versions solc (0.8.19 à 0.8.30 + install à la
 #                            demande) avec détection monorepo foundry.toml.
 #                            (Aderyn est définitivement retiré — archivé nov. 2026.)
-#   5. Audit Multi-Modèles : Workers rapides "gemini-3.5-flash-lite" -> fallback
-#                            "gemini-3.1-flash-lite" (1 000 appels/jour gratuits),
+#   5. Audit Multi-Modèles : Workers rapides "gemini-3.5-flash-lite" -> fallbacks
+#                            "gemini-3.1-flash-lite" / "gemini-2.5-flash-lite"
+#                            (1 020 appels/jour gratuits, split 500K TPM),
 #                            + bypass direct vers le pool de 4 modèles lourds sur
 #                            les contrats cœur (Vault, Pool, Router, Strategy...)
 #                            des cibles à haute valeur (CodeHawks Jour 1 / diffs).

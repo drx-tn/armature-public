@@ -41,7 +41,9 @@
 //        (FOUNDRY_FFI=false, FOUNDRY_FS_PERMISSIONS=[], NO_COLOR=1).
 //   4. ROUTAGE MULTI-MODÈLES GEMINI & AUDIT MULTI-PASSES :
 //      - Workers rapides : "gemini-3.5-flash-lite" avec fallback automatique sur
-//        "gemini-3.1-flash-lite" (1 000 appels/jour gratuits cumulés).
+//        "gemini-3.1-flash-lite" puis "gemini-2.5-flash-lite" (1 020 appels/jour
+//        gratuits cumulés) et split anti-250K TPM (FUZZ-GEN + Passe 1 sur le 2e
+//        modèle, Passe 2 sur le modèle principal = 500K TPM effectifs).
 //      - Bypass contrats cœur (cibles haute valeur : CodeHawks Jour 1 score 100
 //        ou gros git diff) : isole les contrats manipulant directement les fonds
 //        (Vault, Pool, Router, Strategy, Lending...) et les route directement sur
@@ -90,11 +92,13 @@ import (
 const (
 	defaultFallbackModel       = "gemini-3.5-flash-lite"
 	defaultFallbackSecondary   = "gemini-3.1-flash-lite"
+	defaultFallbackTertiary    = "gemini-2.5-flash-lite"
 	defaultWorkerThinkingLevel = "MEDIUM"
 	geminiMaxOutputTokens      = 16384  // Inclut les tokens de raisonnement interne + JSON final
 	geminiPass1MaxOutputTokens = 4096   // Budget de sortie de la Passe 1 (carte d'invariants & flux cross-contract)
 	geminiFuzzMaxOutputTokens  = 8192   // Budget de sortie pour la génération des 5-10 invariants Foundry défensifs
-	maxSourceBudgetChars       = 280000 // Plafond global de code Solidity (~70k tokens sur fenêtre 1M)
+	maxSourceBudgetChars       = 220000 // Plafond global de code Solidity (~58k tokens : reste largement sous la limite 250k TPM)
+	maxPass1SourceBudgetChars  = 140000 // Plafond dédié à la Passe 1 (~38k tokens) pour éviter tout dépassement 250k TPM
 	maxDocsBudgetChars         = 24000  // Plafond pour README.md / SCOPE.md / scope.txt (invariants & Known Issues)
 	maxInvariantMapChars       = 10000  // Plafond pour la synthèse Passe 1 injectée en Passe 2
 	maxSlitherArchChars        = 6500   // Plafond pour Slither --print contract-summary + call-graph
@@ -1786,7 +1790,7 @@ func extractSolidityCodeSnippet(workspace, filePath, funcName string) string {
 }
 
 // collectSolidityContext rassemble le code Solidity in-scope dans un budget
-// global de 280 000 caractères avec :
+// global de 220 000 caractères (~58k tokens, sous le plafond 250k TPM) avec :
 //   - Confinement anti-symlink strict : ignore tout lien symbolique
 //     ("os.ModeSymlink") et vérifie via "filepath.EvalSymlinks" que chaque
 //     fichier lu reste strictement dans le dossier canonique "workspace".
@@ -2788,7 +2792,7 @@ func callGeminiInvariantPass(
 		prompt.WriteString(truncateStr(slitherArchMap, maxSlitherArchChars) + "\n")
 	}
 	prompt.WriteString("\n--- SOLIDITY SOURCE CODE ---\n")
-	prompt.WriteString(solidityBundle)
+	prompt.WriteString(truncateStr(solidityBundle, maxPass1SourceBudgetChars))
 
 	pass1Think := ""
 	if thinkingLevel != "" {
@@ -2883,7 +2887,7 @@ func callGeminiAudit(
 	}
 
 	prompt.WriteString("\n--- SOLIDITY SOURCE CODE ---\n")
-	prompt.WriteString(solidityBundle)
+	prompt.WriteString(truncateStr(solidityBundle, maxPass1SourceBudgetChars))
 	prompt.WriteString("\n\nReturn ONLY a valid JSON object matching:\n")
 	prompt.WriteString(`{"findings":[{"title":"Concise English title","severity":"critical|high|medium|low","category":"e.g. Reentrancy / Oracle / ERC4626","file_path":"path/File.sol","function_name":"funcName","invariant_violated":"Exact invariant broken","root_cause":"Concrete technical root cause in English","impact_summary":"Concrete financial or protocol impact in English","recommended_fix":"Defensive mitigation in English","confidence_score":0.85}]}`)
 	prompt.WriteString("\nIf no concrete vulnerability is found, return {\"findings\":[]}.")
@@ -3111,11 +3115,21 @@ func auditSingleTarget(ctx context.Context, client *http.Client, cfg WorkerConfi
 		return payload
 	}
 
+	// Répartition anti-250K TPM : quand au moins 2 modèles flash-lite sont
+	// disponibles (ex. 3.5-flash-lite + 3.1-flash-lite), on exécute FUZZ-GEN et
+	// Passe 1 en priorité sur le 2e modèle (bucket 250K TPM distinct) afin de
+	// garder les 250K TPM du modèle principal 100 % disponibles pour la Passe 2
+	// (capacité effective cumulée = 500K TPM).
+	auxWorkerModels := workerModels
+	if len(workerModels) >= 2 {
+		auxWorkerModels = buildModelChain(workerModels[1], append([]string{workerModels[0]}, workerModels[2:]...))
+	}
+
 	totalCallsUsed := 0
 
 	// Fuzzing d'invariants générés par Gemini (5 000 runs Foundry gratuits, zéro faux positif)
 	aiFuzzSig, fuzzCalls, fuzzQuotaExhausted := runGeneratedFoundryInvariants(
-		ctx, client, cfg.GeminiAPIKey, workerModels,
+		ctx, client, cfg.GeminiAPIKey, auxWorkerModels,
 		workspace, cfg.SandboxUser, sandboxHome, detectedSolc,
 		t, docsContext, slitherArchMap, solidityBundle,
 	)
@@ -3145,7 +3159,7 @@ func auditSingleTarget(ctx context.Context, client *http.Client, cfg WorkerConfi
 			quotaExhausted bool
 		)
 		invariantMap, pass1Calls, quotaExhausted = callGeminiInvariantPass(
-			ctx, client, cfg.GeminiAPIKey, workerModels, cfg.ThinkingLevel, t, docsContext, slitherArchMap, solidityBundle,
+			ctx, client, cfg.GeminiAPIKey, auxWorkerModels, cfg.ThinkingLevel, t, docsContext, slitherArchMap, solidityBundle,
 		)
 		totalCallsUsed += pass1Calls
 		if quotaExhausted {
@@ -3231,7 +3245,7 @@ func main() {
 	}
 	fallbacks := batchResp.GeminiFallbackModels
 	if len(fallbacks) == 0 {
-		fallbacks = []string{defaultFallbackSecondary}
+		fallbacks = []string{defaultFallbackSecondary, defaultFallbackTertiary}
 	}
 	workerModels := buildModelChain(primaryModel, fallbacks)
 	heavyModels := buildModelChain("", batchResp.GeminiHeavyModels)
