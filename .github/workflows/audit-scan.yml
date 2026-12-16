@@ -20,7 +20,17 @@
 #   1. Go 1.27.4           : compile "audit-worker/audit_runner.go" (< 2s).
 #   2. Foundry (stable)    : fuzzing hors-ligne 5 000 runs ("forge test --offline
 #                            --fuzz-runs 5000") sur les invariants du dépôt ET
-#                            sur 5 à 10 invariants défensifs générés par Gemini.
+#                            sur 5 à 10 invariants défensifs générés par Gemini
+#                            (précédé d'un pré-contrôle "forge build --offline"
+#                            + "forge-std" pour économiser l'appel Gemini si le
+#                            dépôt ne compile pas hors-ligne).
+#   2 bis. Sous-modules &  : "git submodule update --init --recursive" (réécriture
+#          npm durci         SSH->HTTPS + repli sans --depth 1) et installation
+#                            conditionnelle "npm --ignore-scripts" sous "nobody"
+#                            (neutralisation de tout ".npmrc" tiers + registre
+#                            officiel registry.npmjs.org forcé) uniquement si
+#                            "package.json" contient des librairies Solidity
+#                            (@openzeppelin, solady, @uniswap, etc.).
 #   3. Semgrep             : applique et valide ("--validate") les 22 règles DeFi
 #                            de "semgrep-rules.yml".
 #   4. Slither + solc      : détecteurs High/Medium + printers d'architecture
@@ -111,7 +121,7 @@ jobs:
           # Installation résiliente des versions Solidity courantes (0.8.19 à 0.8.30).
           # Le "|| true" garantit que le workflow n'échoue jamais si une version
           # mineure n'est pas disponible sur le miroir solc-select.
-          for ver in 0.8.19 0.8.20 0.8.21 0.8.23 0.8.24 0.8.25 0.8.26 0.8.28 0.8.30; do
+          for ver in 0.8.19 0.8.20 0.8.21 0.8.23 0.8.24 0.8.25 0.8.26 0.8.27 0.8.28 0.8.29 0.8.30; do
             solc-select install "${ver}" >/dev/null 2>&1 || true
           done
           solc-select use 0.8.28 >/dev/null 2>&1 || solc-select use 0.8.24 >/dev/null 2>&1 || true
@@ -124,6 +134,7 @@ jobs:
           echo "✅ Versions outils prêtes :"
           go version
           forge --version
+          npm --version || true
           semgrep --version
           semgrep --validate --config "${GITHUB_WORKSPACE}/audit-worker/semgrep-rules.yml" || echo "⚠️ Validation Semgrep avertissement (non bloquant)."
           slither --version

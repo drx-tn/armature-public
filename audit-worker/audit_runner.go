@@ -234,6 +234,44 @@ var (
 		"*.t.sol",
 		"*.s.sol",
 	}
+
+	// Dépendances npm Solidity/DeFi connues justifiant une installation durcie
+	// ("npm --ignore-scripts") afin que Slither et Foundry puissent résoudre les
+	// imports depuis "node_modules/" sans jamais installer un frontend React/Next.js.
+	solidityNodeDepHints = []string{
+		"@openzeppelin",
+		"solmate",
+		"solady",
+		"@uniswap",
+		"@chainlink",
+		"@layerzerolabs",
+		"@aave",
+		"@balancer",
+		"@curve",
+		"@gnosis",
+		"@safe-global",
+		"@prb",
+		"prb-math",
+		"forge-std",
+		"ds-test",
+		"hardhat",
+		"@nomicfoundation",
+		"erc721a",
+		"@pythnetwork",
+		"@morpho-org",
+		"@euler-xyz",
+		"@pendle",
+		"@sablier",
+		"@across-protocol",
+		"@axelar-network",
+		"@hyperlane-xyz",
+		"v4-core",
+		"v4-periphery",
+		"v3-core",
+		"v3-periphery",
+		"v2-core",
+		"v2-periphery",
+	}
 )
 
 // WorkerConfig contient les réglages du worker 4-vCPU chargés depuis les
@@ -687,13 +725,18 @@ func runUntrustedCommandWithTimeout(parent context.Context, dir, sandboxUser, sa
 //   - core.symlinks=false      : empêche la création de liens symboliques
 //   - protocol.allow=never + protocol.https.allow=always : n'autorise que HTTPS
 //     (bloque "file://", "ext::", "ssh://", etc. dans ".gitmodules")
+//   - url.https://github.com/.insteadOf=git@github.com: (et ssh://git@github.com/)
+//     convertit automatiquement les sous-modules GitHub déclarés en SSH vers HTTPS
+//     afin que "forge-std" ou OpenZeppelin se téléchargent sans clé SSH.
 func runGitCommandWithTimeout(parent context.Context, dir string, timeout time.Duration, args ...string) (string, error) {
-	fullArgs := make([]string, 0, len(args)+8)
+	fullArgs := make([]string, 0, len(args)+12)
 	fullArgs = append(fullArgs,
 		"-c", "core.hooksPath=/dev/null",
 		"-c", "core.symlinks=false",
 		"-c", "protocol.allow=never",
 		"-c", "protocol.https.allow=always",
+		"-c", "url.https://github.com/.insteadOf=git@github.com:",
+		"-c", "url.https://github.com/.insteadOf=ssh://git@github.com/",
 	)
 	fullArgs = append(fullArgs, args...)
 	return runCommandWithTimeout(parent, dir, timeout, "git", fullArgs...)
@@ -893,10 +936,15 @@ func cloneGitHubTarget(ctx context.Context, workspace string, t BatchTargetItem)
 
 	// Initialisation non bloquante des sous-modules Git HTTPS (OpenZeppelin,
 	// forge-std...) afin que Slither et Foundry puissent compiler "lib/".
+	// Tentative rapide avec "--depth 1", puis repli sans "--depth 1" si un
+	// sous-module est épinglé sur un commit ancien non annoncé en tête de branche.
 	if _, errMod := os.Stat(filepath.Join(workspace, ".gitmodules")); errMod == nil {
 		if _, errSub := runGitCommandWithTimeout(ctx, workspace, 60*time.Second,
 			"submodule", "update", "--init", "--recursive", "--depth", "1"); errSub != nil {
-			log.Printf("⚠️ [GIT] Sous-modules partiels ou ignorés (non bloquant).")
+			if _, errSubFull := runGitCommandWithTimeout(ctx, workspace, 90*time.Second,
+				"submodule", "update", "--init", "--recursive"); errSubFull != nil {
+				log.Printf("⚠️ [GIT] Sous-modules partiels ou ignorés (non bloquant).")
+			}
 		}
 	}
 
@@ -1168,6 +1216,22 @@ func fetchEtherscanTarget(ctx context.Context, client *http.Client, workspace, a
 // 5. ANALYSES STATIQUES / FOUNDRY & COLLECTE SÉCURISÉE DES FICHIERS SOLIDITY
 // ==============================================================================
 
+// shouldPruneAuditWalkDir retourne true pour les dossiers techniques, caches,
+// tests ou bibliothèques tierces que "filepath.WalkDir" doit ignorer d'emblée
+// via "filepath.SkipDir" afin de ne jamais parcourir des milliers de fichiers
+// dans "node_modules/", ".git/", "lib/", "out/" ou "cache/".
+func shouldPruneAuditWalkDir(dirName string) bool {
+	switch strings.ToLower(strings.TrimSpace(dirName)) {
+	case ".git", "node_modules", "lib", "out", "cache", "artifacts", "broadcast",
+		"dependencies", "vendor", "forge-std", "test", "tests", "mock", "mocks",
+		"script", "scripts", "audits", "@openzeppelin", "openzeppelin-contracts",
+		"solmate", "solady", "prb-math", "ds-test":
+		return true
+	default:
+		return false
+	}
+}
+
 // isExcludedSolidityPath retourne true pour tout fichier qui ne doit pas être
 // audité comme contrat métier de production (fichiers non-.sol, tests *.t.sol,
 // scripts *.s.sol, mocks et bibliothèques standard OpenZeppelin/Solmate/Solady).
@@ -1400,7 +1464,19 @@ func extractCoreContractPaths(workspace string, scopePaths []string, slitherArch
 	archLower := strings.ToLower(slitherArchMap)
 	var out []string
 	_ = filepath.WalkDir(workspace, func(path string, d os.DirEntry, err error) error {
-		if err != nil || d.Type()&os.ModeSymlink != 0 || d.IsDir() {
+		if err != nil {
+			return nil
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if d.IsDir() {
+			if path != workspace && shouldPruneAuditWalkDir(d.Name()) {
+				return filepath.SkipDir
+			}
 			return nil
 		}
 		rel, errRel := filepath.Rel(workspace, path)
@@ -1519,7 +1595,19 @@ func detectMatchingSolcVersion(ctx context.Context, workspace string) string {
 	rangeCompat := make(map[string]bool)
 	scanned := 0
 	_ = filepath.WalkDir(workspace, func(path string, d os.DirEntry, err error) error {
-		if err != nil || d.Type()&os.ModeSymlink != 0 || d.IsDir() || scanned >= 40 {
+		if err != nil || scanned >= 40 {
+			return nil
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if d.IsDir() {
+			if path != workspace && shouldPruneAuditWalkDir(d.Name()) {
+				return filepath.SkipDir
+			}
 			return nil
 		}
 		rel, errRel := filepath.Rel(workspace, path)
@@ -1821,9 +1909,15 @@ func collectSolidityContext(workspace string, scopePaths []string, priorityFiles
 			}
 			// Rejette explicitement tout lien symbolique (fichier ou dossier)
 			if d.Type()&os.ModeSymlink != 0 {
+				if d.IsDir() {
+					return filepath.SkipDir
+				}
 				return nil
 			}
 			if d.IsDir() {
+				if path != workspace && shouldPruneAuditWalkDir(d.Name()) {
+					return filepath.SkipDir
+				}
 				return nil
 			}
 			rel, errRel := filepath.Rel(workspace, path)
@@ -1941,7 +2035,19 @@ func selectSolcEntrypointFiles(workspace string, scopePaths []string, maxFiles i
 	gather := func(applyScope bool) []solCandidate {
 		var list []solCandidate
 		_ = filepath.WalkDir(workspace, func(path string, d os.DirEntry, err error) error {
-			if err != nil || d.Type()&os.ModeSymlink != 0 || d.IsDir() {
+			if err != nil {
+				return nil
+			}
+			if d.Type()&os.ModeSymlink != 0 {
+				if d.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if d.IsDir() {
+				if path != workspace && shouldPruneAuditWalkDir(d.Name()) {
+					return filepath.SkipDir
+				}
 				return nil
 			}
 			rel, errRel := filepath.Rel(workspace, path)
@@ -2390,11 +2496,233 @@ func isSafeGeneratedInvariantSolidity(src string) bool {
 	return true
 }
 
+// packageJSONNeedsSolidityInstall inspecte "package.json", "foundry.toml" et
+// "remappings.txt" dans "dir" afin de déterminer si l'installation de
+// "node_modules/" est réellement utile à la compilation Solidity (ex. présence
+// d'@openzeppelin, solmate, solady, @uniswap, hardhat ou d'un remapping vers
+// "node_modules/"). Évite d'installer inutilement un frontend React/Next.js.
+func packageJSONNeedsSolidityInstall(dir string) bool {
+	pkgPath := filepath.Join(dir, "package.json")
+	info, err := os.Lstat(pkgPath)
+	if err != nil || info.IsDir() || info.Mode()&os.ModeSymlink != 0 || info.Size() <= 0 || info.Size() > 512*1024 {
+		return false
+	}
+
+	// Si foundry.toml ou remappings.txt référence explicitement node_modules/,
+	// on autorise l'installation même pour un paquet Solidity interne/privé.
+	for _, cfgName := range []string{"foundry.toml", "remappings.txt"} {
+		if raw, errR := os.ReadFile(filepath.Join(dir, cfgName)); errR == nil {
+			if strings.Contains(strings.ToLower(string(raw)), "node_modules/") {
+				return true
+			}
+		}
+	}
+
+	rawPkg, errRead := os.ReadFile(pkgPath)
+	if errRead != nil {
+		return false
+	}
+	var parsed struct {
+		Dependencies     map[string]any `json:"dependencies"`
+		DevDependencies  map[string]any `json:"devDependencies"`
+		PeerDependencies map[string]any `json:"peerDependencies"`
+	}
+	if err := json.Unmarshal(rawPkg, &parsed); err != nil {
+		return false
+	}
+	allDeps := []map[string]any{parsed.Dependencies, parsed.DevDependencies, parsed.PeerDependencies}
+	for _, m := range allDeps {
+		for depName := range m {
+			lowerDep := strings.ToLower(strings.TrimSpace(depName))
+			for _, hint := range solidityNodeDepHints {
+				if lowerDep == hint || strings.HasPrefix(lowerDep, hint+"/") || strings.Contains(lowerDep, hint) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// installSolidityNodeModulesIfNeeded installe de manière strictement durcie les
+// dépendances npm Solidity ("@openzeppelin", "solady", etc.) lorsque le projet
+// Foundry ou la racine du dépôt utilise "package.json" pour ses librairies .sol :
+//   - Exécution sous utilisateur isolé "nobody" (variables d'environnement purgées)
+//   - "--ignore-scripts" + "npm_config_ignore_scripts=true" obligatoires afin de
+//     bloquer 100 % des scripts arbitraires "preinstall"/"postinstall" tiers
+//   - Timeout borné (75 s "npm ci", repli 90 s "npm install") et totalement non bloquant.
+func installSolidityNodeModulesIfNeeded(ctx context.Context, workspace, sandboxUser, sandboxHome string) {
+	if _, err := exec.LookPath("npm"); err != nil {
+		return
+	}
+
+	candidates := make([]string, 0, 2)
+	if foundryDir := findFoundryProjectDir(workspace); foundryDir != "" {
+		candidates = append(candidates, foundryDir)
+	}
+	if len(candidates) == 0 || filepath.Clean(candidates[0]) != filepath.Clean(workspace) {
+		candidates = append(candidates, workspace)
+	}
+
+	npmExtraEnv := []string{
+		"npm_config_ignore_scripts=true",
+		"npm_config_registry=https://registry.npmjs.org",
+		"npm_config_audit=false",
+		"npm_config_fund=false",
+		"npm_config_update_notifier=false",
+	}
+	if sandboxHome != "" {
+		npmCacheDir := filepath.Join(sandboxHome, ".npm")
+		_ = os.MkdirAll(npmCacheDir, 0o777)
+		_ = os.Chmod(npmCacheDir, 0o777)
+		npmExtraEnv = append(npmExtraEnv, "NPM_CONFIG_CACHE="+npmCacheDir)
+	}
+
+	for _, dir := range candidates {
+		// Si node_modules est déjà présent et non vide, inutile de réinstaller
+		if entries, errNM := os.ReadDir(filepath.Join(dir, "node_modules")); errNM == nil && len(entries) > 0 {
+			continue
+		}
+		if !packageJSONNeedsSolidityInstall(dir) {
+			continue
+		}
+		if sandboxUser != "" {
+			_ = os.Chmod(dir, 0o777)
+		}
+		// Neutralise tout ".npmrc" tiers présent dans le clone temporaire afin
+		// d'éviter une redirection de registre malveillante ou un plantage sur
+		// un jeton d'authentification manquant (${NPM_TOKEN}).
+		_ = os.Remove(filepath.Join(dir, ".npmrc"))
+		if filepath.Clean(dir) != filepath.Clean(workspace) {
+			_ = os.Remove(filepath.Join(workspace, ".npmrc"))
+		}
+
+		installed := false
+		if lockInfo, errLock := os.Lstat(filepath.Join(dir, "package-lock.json")); errLock == nil && !lockInfo.IsDir() && lockInfo.Mode()&os.ModeSymlink == 0 {
+			_, errCI := runUntrustedCommandWithTimeout(
+				ctx, dir, sandboxUser, sandboxHome, 75*time.Second, npmExtraEnv,
+				"npm", "ci", "--ignore-scripts", "--registry=https://registry.npmjs.org", "--no-audit", "--no-fund", "--loglevel=error",
+			)
+			if errCI == nil {
+				installed = true
+			}
+		}
+		if !installed {
+			_, errInst := runUntrustedCommandWithTimeout(
+				ctx, dir, sandboxUser, sandboxHome, 90*time.Second, npmExtraEnv,
+				"npm", "install", "--ignore-scripts", "--registry=https://registry.npmjs.org", "--no-audit", "--no-fund", "--no-package-lock", "--legacy-peer-deps", "--loglevel=error",
+			)
+			if errInst == nil {
+				installed = true
+			}
+		}
+
+		if installed {
+			log.Printf("📦 [NPM] Dépendances Solidity installées hors-scripts (--ignore-scripts).")
+		} else {
+			log.Printf("ℹ️ [NPM] Installation dépendances Solidity non aboutie (non bloquant).")
+		}
+	}
+}
+
+// hasForgeStdAvailable vérifie localement si la bibliothèque "forge-std/Test.sol"
+// est présente (dans "lib/", "dependencies/", "node_modules/", un dossier parent
+// de monorepo ou via "remappings.txt" / "foundry.toml") afin d'éviter d'appeler
+// Gemini pour rédiger des invariants Foundry impossibles à importer hors-ligne.
+func hasForgeStdAvailable(foundryDir, workspace string) bool {
+	directCandidates := []string{
+		filepath.Join(foundryDir, "lib", "forge-std", "src", "Test.sol"),
+		filepath.Join(foundryDir, "node_modules", "forge-std", "src", "Test.sol"),
+		filepath.Join(foundryDir, "dependencies", "forge-std", "src", "Test.sol"),
+	}
+	if workspace != "" && filepath.Clean(workspace) != filepath.Clean(foundryDir) {
+		directCandidates = append(directCandidates,
+			filepath.Join(workspace, "lib", "forge-std", "src", "Test.sol"),
+			filepath.Join(workspace, "node_modules", "forge-std", "src", "Test.sol"),
+		)
+	}
+	for _, cand := range directCandidates {
+		if info, err := os.Stat(cand); err == nil && !info.IsDir() {
+			return true
+		}
+	}
+
+	// Gestion Soldeer (ex. dependencies/forge-std-1.9.4/src/Test.sol)
+	if depEntries, err := os.ReadDir(filepath.Join(foundryDir, "dependencies")); err == nil {
+		for _, e := range depEntries {
+			if e.IsDir() && strings.HasPrefix(strings.ToLower(e.Name()), "forge-std") {
+				if info, errS := os.Stat(filepath.Join(foundryDir, "dependencies", e.Name(), "src", "Test.sol")); errS == nil && !info.IsDir() {
+					return true
+				}
+			}
+		}
+	}
+
+	// Vérification des remappings personnalisés dans remappings.txt ou foundry.toml
+	for _, cfgName := range []string{"remappings.txt", "foundry.toml"} {
+		raw, errR := os.ReadFile(filepath.Join(foundryDir, cfgName))
+		if errR != nil {
+			continue
+		}
+		for _, ln := range strings.Split(string(raw), "\n") {
+			clean := strings.Trim(strings.TrimSpace(ln), `'",`)
+			idx := strings.Index(strings.ToLower(clean), "forge-std/=")
+			if idx == -1 {
+				continue
+			}
+			targetRel := strings.Trim(strings.TrimSpace(clean[idx+len("forge-std/="):]), `'",`)
+			if targetRel == "" || strings.Contains(targetRel, "..") {
+				continue
+			}
+			candTest := filepath.Join(foundryDir, filepath.FromSlash(targetRel), "Test.sol")
+			if info, errS := os.Stat(candTest); errS == nil && !info.IsDir() {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// canCompileFoundryOffline lance un rapide pré-contrôle "forge build --offline"
+// (en sautant les tests et scripts tiers) sous sandbox "nobody" avant d'appeler
+// Gemini en [FUZZ IA]. Si le projet ne compile pas hors-ligne, on économise
+// immédiatement 1 appel Gemini ; s'il compile, le cache Foundry est déjà chaud
+// pour accélérer l'exécution des 5 000 runs d'invariants qui suit.
+func canCompileFoundryOffline(ctx context.Context, foundryDir, testRelDir, sandboxUser, sandboxHome, detectedSolc string) bool {
+	if foundryDir != "" && sandboxUser != "" {
+		_ = os.Chmod(foundryDir, 0o777)
+	}
+	var extraEnv []string
+	cleanTestDir := strings.Trim(testRelDir, "/")
+	forgeArgs := []string{"build", "--offline", "--skip", "script/**", "--skip", "scripts/**"}
+	if cleanTestDir != "" {
+		forgeArgs = append(forgeArgs, "--skip", cleanTestDir+"/**")
+	}
+	if cleanTestDir != "test" {
+		forgeArgs = append(forgeArgs, "--skip", "test/**")
+	}
+	if cleanTestDir != "tests" {
+		forgeArgs = append(forgeArgs, "--skip", "tests/**")
+	}
+	if detectedSolc != "" {
+		extraEnv = append(extraEnv, "SOLC_VERSION="+detectedSolc)
+	}
+	if solcBin := resolveLocalSolcBinary(detectedSolc); solcBin != "" {
+		forgeArgs = append(forgeArgs, "--use", solcBin)
+	}
+	_, err := runUntrustedCommandWithTimeout(ctx, foundryDir, sandboxUser, sandboxHome, 75*time.Second, extraEnv,
+		"forge", forgeArgs...)
+	return err == nil
+}
+
 // runGeneratedFoundryInvariants demande à Gemini de rédiger 5 à 10 tests
 // d'invariants Foundry strictement défensifs ("invariant_*") à partir du README
 // et des contrats métier, puis les exécute gratuitement dans GitHub Actions avec
 // "forge test --offline --fuzz-runs 5000 -vvv" sous sandbox "nobody".
-// Retourne (counterexamples, callsUsed, quotaExhaustedAll). Tout échec de compilation est non bloquant.
+// Avant tout appel Gemini, un pré-contrôle vérifie la présence de "forge-std"
+// et la compilation hors-ligne ("forge build --offline") afin d'économiser 1
+// appel Gemini sur les dépôts non compilables.
+// Retourne (counterexamples, callsUsed, quotaExhaustedAll). Tout échec est non bloquant.
 func runGeneratedFoundryInvariants(
 	ctx context.Context,
 	client *http.Client,
@@ -2424,6 +2752,14 @@ func runGeneratedFoundryInvariants(
 			}
 		}
 	}
+
+	// Économie d'appels Gemini : vérifie localement que forge-std existe et que
+	// les contrats du dépôt compilent hors-ligne AVANT d'appeler Gemini.
+	if !hasForgeStdAvailable(foundryDir, workspace) || !canCompileFoundryOffline(ctx, foundryDir, testRelDir, sandboxUser, sandboxHome, detectedSolc) {
+		log.Printf("ℹ️ [FUZZ IA] Pré-contrôle Foundry hors-ligne non satisfait (forge-std ou compilation) : appel Gemini économisé (non bloquant).")
+		return "", 0, false
+	}
+
 	testAbsDir := filepath.Join(foundryDir, filepath.FromSlash(testRelDir))
 	if errMk := os.MkdirAll(testAbsDir, 0o777); errMk != nil {
 		return "", 0, false
@@ -3083,6 +3419,10 @@ func auditSingleTarget(ctx context.Context, client *http.Client, cfg WorkerConfi
 	// Prépare les permissions du workspace et un HOME temporaire inscriptible pour la sandbox
 	sandboxHome, cleanupSandboxHome := prepareWorkspaceForSandbox(workspace, cfg.SandboxUser)
 	defer cleanupSandboxHome()
+
+	// Installe au besoin les dépendances npm Solidity (@openzeppelin, solady...)
+	// avec "--ignore-scripts" sous sandbox "nobody" AVANT Slither et Foundry.
+	installSolidityNodeModulesIfNeeded(ctx, workspace, cfg.SandboxUser, sandboxHome)
 
 	// Analyses statiques & fuzzing hors-ligne exécutés AVANT la collecte du bundle
 	// afin d'injecter en priorité absolue (Rang 0) tous les fichiers signalés.

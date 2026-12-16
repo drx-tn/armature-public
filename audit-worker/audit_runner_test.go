@@ -301,3 +301,62 @@ func TestCompareSemver(t *testing.T) {
 		t.Fatalf("expected major.minor '0.8', got %q", got)
 	}
 }
+
+// TestPackageJSONNeedsSolidityInstall vérifie que l'installation durcie npm
+// (--ignore-scripts) n'est déclenchée que pour des dépendances Solidity/Web3
+// ou un remapping vers node_modules/, et jamais pour un frontend React/Next.js.
+func TestPackageJSONNeedsSolidityInstall(t *testing.T) {
+	// 1. Frontend pur React/Next.js -> doit retourner false
+	frontendDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(frontendDir, "package.json"), []byte(`{"dependencies":{"react":"^18.0.0","next":"^14.0.0"}}`), 0o644)
+	if packageJSONNeedsSolidityInstall(frontendDir) {
+		t.Fatal("pure React/Next.js frontend package.json must NOT trigger npm install")
+	}
+
+	// 2. Projet Solidity utilisant @openzeppelin/contracts -> doit retourner true
+	ozDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(ozDir, "package.json"), []byte(`{"devDependencies":{"@openzeppelin/contracts":"^5.0.0"}}`), 0o644)
+	if !packageJSONNeedsSolidityInstall(ozDir) {
+		t.Fatal("package.json with @openzeppelin/contracts must trigger hardened npm install")
+	}
+
+	// 3. Remapping explicite vers node_modules/ dans remappings.txt -> doit retourner true
+	remapDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(remapDir, "package.json"), []byte(`{"dependencies":{"custom-protocol-lib":"1.0.0"}}`), 0o644)
+	_ = os.WriteFile(filepath.Join(remapDir, "remappings.txt"), []byte("custom-lib/=node_modules/custom-protocol-lib/contracts/\n"), 0o644)
+	if !packageJSONNeedsSolidityInstall(remapDir) {
+		t.Fatal("remappings.txt pointing to node_modules/ must trigger hardened npm install")
+	}
+}
+
+// TestHasForgeStdAvailable vérifie la détection locale de forge-std/Test.sol
+// (lib/, node_modules/, Soldeer dependencies/, remappings.txt) utilisée avant
+// [FUZZ IA] pour économiser 1 appel Gemini lorsque le dépôt ne peut pas compiler.
+func TestHasForgeStdAvailable(t *testing.T) {
+	emptyDir := t.TempDir()
+	if hasForgeStdAvailable(emptyDir, emptyDir) {
+		t.Fatal("empty directory must NOT report forge-std available")
+	}
+
+	libDir := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(libDir, "lib", "forge-std", "src"), 0o755)
+	_ = os.WriteFile(filepath.Join(libDir, "lib", "forge-std", "src", "Test.sol"), []byte("pragma solidity ^0.8.0;"), 0o644)
+	if !hasForgeStdAvailable(libDir, libDir) {
+		t.Fatal("lib/forge-std/src/Test.sol must be detected")
+	}
+
+	soldeerDir := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(soldeerDir, "dependencies", "forge-std-1.9.4", "src"), 0o755)
+	_ = os.WriteFile(filepath.Join(soldeerDir, "dependencies", "forge-std-1.9.4", "src", "Test.sol"), []byte("pragma solidity ^0.8.0;"), 0o644)
+	if !hasForgeStdAvailable(soldeerDir, soldeerDir) {
+		t.Fatal("Soldeer dependencies/forge-std-1.9.4/src/Test.sol must be detected")
+	}
+
+	remapDir := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(remapDir, "vendor", "fs", "src"), 0o755)
+	_ = os.WriteFile(filepath.Join(remapDir, "vendor", "fs", "src", "Test.sol"), []byte("pragma solidity ^0.8.0;"), 0o644)
+	_ = os.WriteFile(filepath.Join(remapDir, "remappings.txt"), []byte("forge-std/=vendor/fs/src/\n"), 0o644)
+	if !hasForgeStdAvailable(remapDir, remapDir) {
+		t.Fatal("custom remappings.txt forge-std/= mapping must be detected")
+	}
+}
