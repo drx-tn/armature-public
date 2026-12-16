@@ -111,7 +111,9 @@ const (
 	multiPassPriorityThreshold = 95     // Seuil d'activation auto de l'audit Multi-Passes (concours/diffs = 100, upgrades = 100, prioritaires >= 95)
 	foundryInvariantFuzzRuns   = "5000" // Nombre d'itérations de fuzzing Foundry gratuites sur GitHub Actions 4-vCPU
 	maxWebhookErrorChars       = 2000   // Plafond UTF-8 sûr pour le champ error_message envoyé au VPS-1
-	workerGlobalTimeout        = 20 * time.Minute
+	workerGlobalTimeout        = 30 * time.Minute // < timeout-minutes: 35 du runner GitHub Actions (lot de 3 cibles séquentielles)
+	minRemainingForNextTarget  = 4 * time.Minute  // Marge minimale restante avant d'entamer la cible suivante d'un lot
+	interTargetDelay           = 4 * time.Second  // Pause douce anti-RPM entre 2 cibles consécutives d'un même lot
 	httpTimeout                = 180 * time.Second
 	zeroEVMAddress             = "0x0000000000000000000000000000000000000000"
 
@@ -3545,7 +3547,7 @@ func main() {
 		log.Fatal("❌ VPS_API_URL et WORKER_WEBHOOK_SECRET sont obligatoires.")
 	}
 
-	// Timeout global (20 min < timeout-minutes: 25 du runner) afin de toujours
+	// Timeout global (30 min < timeout-minutes: 35 du runner) afin de toujours
 	// renvoyer /api/webhook proprement avant l'arrêt brutal par GitHub Actions.
 	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -3592,7 +3594,48 @@ func main() {
 	log.Printf("⚙️ Worker %s démarré : %d cible(s), modèles=%s (pool lourd=%s).",
 		cfg.WorkerID, len(batchResp.Targets), strings.Join(workerModels, "->"), strings.Join(heavyModels, ","))
 
-	for _, target := range batchResp.Targets {
+	stopBatchReason := ""
+	stopBatchQuota := false
+
+	for idx, target := range batchResp.Targets {
+		// Si une cible précédente du lot a épuisé le quota Gemini ou s'il reste
+		// moins de 4 minutes avant la fin du timeout global (pour cible #2/#3),
+		// on libère proprement les cibles restantes en erreur transitoire
+		// ("context deadline exceeded" / "timeout global du lot" -> 0 pénalité).
+		lowRemaining := false
+		if idx > 0 {
+			if dl, hasDL := ctx.Deadline(); hasDL && time.Until(dl) < minRemainingForNextTarget {
+				lowRemaining = true
+			}
+		}
+		if stopBatchReason != "" || ctx.Err() != nil || lowRemaining {
+			reason := stopBatchReason
+			if reason == "" {
+				reason = "timeout global du lot atteint avant démarrage de cette cible (context deadline exceeded, réessai auto sans pénalité)"
+			}
+			relPayload := WebhookPayload{
+				BatchUID:       cfg.BatchUID,
+				TargetID:       target.TargetID,
+				Status:         "error",
+				QuotaExhausted: stopBatchQuota,
+				ErrorMessage:   truncateStr(reason, maxWebhookErrorChars),
+				Findings:       []IncomingFinding{},
+			}
+			sendCtx, sendCancel := context.WithTimeout(context.Background(), 30*time.Second)
+			_ = signedPostJSON(sendCtx, client, cfg.VPSAPIURL+"/api/webhook", cfg.WebhookSecret, relPayload, nil)
+			sendCancel()
+			log.Printf("↩️ Cible #%d libérée proprement (%s).", target.TargetID, reason)
+			continue
+		}
+
+		// Pause douce anti-RPM entre deux cibles consécutives du lot
+		if idx > 0 {
+			select {
+			case <-ctx.Done():
+			case <-time.After(interTargetDelay):
+			}
+		}
+
 		// Logs volontairement anonymisés par défaut sur dépôt public :
 		// ni nom de dépôt ni nombre de constats ne sont exposés publiquement.
 		if cfg.VerboseLogs {
@@ -3604,6 +3647,10 @@ func main() {
 		}
 
 		webhookPayload := auditSingleTarget(ctx, client, cfg, workerModels, heavyModels, target)
+		if webhookPayload.QuotaExhausted {
+			stopBatchQuota = true
+			stopBatchReason = "HTTP 429 quota quotidien Gemini épuisé sur une cible précédente du lot (réessai auto sans pénalité)"
+		}
 
 		// Contexte dédié court pour garantir l'envoi du webhook même si le timeout global vient d'expirer
 		sendCtx, sendCancel := context.WithTimeout(context.Background(), 30*time.Second)

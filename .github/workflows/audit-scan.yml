@@ -10,11 +10,11 @@
 # ARCHITECTURE SÉQUENTIELLE ANTI-HTTP 429 ("worker-1") :
 #   - Ce workflow n'exécute volontairement qu'UN SEUL worker à la fois
 #     ("concurrency: group: armature-audit-worker", "cancel-in-progress: false")
-#     et traite 1 cible par exécution ("MAX_TARGETS: 1").
-#   - Pourquoi ? Pour ne jamais déclencher en rafale les limites de requêtes
-#     par minute (HTTP 429) de l'API Gemini, tout en vidant la file d'attente
-#     de manière continue et fiable (déclenchement toutes les 15 min par le
-#     Veilleur "watcher.go" du VPS-1 + filet de sécurité cron toutes les 4h).
+#     et traite jusqu'à 3 cibles séquentiellement par exécution ("MAX_TARGETS: 3",
+#     pause de 4 s entre cibles) afin d'exploiter pleinement les 1 100 appels
+#     Gemini gratuits quotidiens sans jamais déclencher de rafale HTTP 429, tout
+#     en amortissant par 3 le temps d'installation des outils (déclenchement par
+#     le Veilleur "watcher.go" toutes les 10 min + chaînage post-webhook).
 #
 # OUTILS INSTALLÉS SUR LE RUNNER 4-VCPU (ISOLATION D'UID "SANDBOX_USER=nobody") :
 #   1. Go 1.27.4           : compile "audit-worker/audit_runner.go" (< 2s).
@@ -80,7 +80,7 @@ jobs:
   run-audit-worker:
     name: Worker Séquentiel (worker-1)
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 35
 
     steps:
       # ------------------------------------------------------------------------
@@ -152,7 +152,7 @@ jobs:
           ETHERSCAN_API_KEY: ${{ secrets.ETHERSCAN_API_KEY }}
           BATCH_UID: ${{ inputs.batch_uid || format('cron-{0}', github.run_id) }}
           WORKER_ID: "worker-1"
-          MAX_TARGETS: "1"
+          MAX_TARGETS: "3"
           SANDBOX_USER: "nobody"
           SEMGREP_RULES_PATH: "${{ github.workspace }}/audit-worker/semgrep-rules.yml"
         run: |
