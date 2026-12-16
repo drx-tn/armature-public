@@ -91,7 +91,7 @@ jobs:
           fetch-depth: 1
 
       # ------------------------------------------------------------------------
-      # ÉTAPE 2 : INSTALLATION DE GO 1.27.4 & FOUNDRY (AVEC CACHE actions/cache@v5)
+      # ÉTAPE 2 : INSTALLATION DE GO 1.27.4 & FOUNDRY (FORGE)
       # ------------------------------------------------------------------------
       - name: Setup Go 1.27.4
         uses: actions/setup-go@v6
@@ -99,18 +99,13 @@ jobs:
           go-version: "1.27.4"
           cache: false
 
-      - name: Cache Foundry toolchain
-        id: cache-foundry
-        uses: actions/cache@v5
-        with:
-          path: ~/.foundry/bin
-          key: armature-foundry-v1-${{ runner.os }}
-
-      - name: Install Foundry (forge) on cache miss
-        if: steps.cache-foundry.outputs.cache-hit != 'true'
+      # foundry-toolchain installe le binaire précompilé en ~4s dans le toolcache
+      # (hors ~/.foundry/bin) : on l'exécute directement sans cache RPC inutile.
+      - name: Install Foundry (forge)
         uses: foundry-rs/foundry-toolchain@v1
         with:
           version: stable
+          cache: false
 
       # ------------------------------------------------------------------------
       # ÉTAPE 3 : OUTILS D'ANALYSE STATIQUE (SEMGREP, SLITHER, SOLC — CACHÉS)
@@ -148,16 +143,15 @@ jobs:
 
       - name: Export cached tool PATH, sandbox permissions & validate rules
         run: |
-          echo "${HOME}/.foundry/bin" >> "${GITHUB_PATH}"
           echo "${HOME}/.armature-tools-venv/bin" >> "${GITHUB_PATH}"
-          export PATH="${HOME}/.foundry/bin:${HOME}/.armature-tools-venv/bin:${PATH}"
+          export PATH="${HOME}/.armature-tools-venv/bin:${PATH}"
 
           # Rend les binaires Foundry / venv Python / solc-select lisibles par "nobody"
           # sur chaque run (y compris après restauration du cache) pour l'isolation d'UID.
           chmod a+rx "${HOME}" || true
           chmod -R a+rX "${HOME}/.foundry" "${HOME}/.solc-select" "${HOME}/.armature-tools-venv" "${GITHUB_WORKSPACE}/audit-worker" 2>/dev/null || true
 
-          echo "✅ Versions outils prêtes (cache foundry=${{ steps.cache-foundry.outputs.cache-hit || 'false' }}, tools=${{ steps.cache-tools.outputs.cache-hit || 'false' }}) :"
+          echo "✅ Versions outils prêtes (cache tools=${{ steps.cache-tools.outputs.cache-hit || 'false' }}) :"
           go version
           forge --version
           npm --version || true
