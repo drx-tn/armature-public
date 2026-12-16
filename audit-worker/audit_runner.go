@@ -111,7 +111,7 @@ const (
 	multiPassPriorityThreshold = 95     // Seuil d'activation auto de l'audit Multi-Passes (concours/diffs = 100, upgrades = 100, prioritaires >= 95)
 	foundryInvariantFuzzRuns   = "5000" // Nombre d'itérations de fuzzing Foundry gratuites sur GitHub Actions 4-vCPU
 	maxWebhookErrorChars       = 2000   // Plafond UTF-8 sûr pour le champ error_message envoyé au VPS-1
-	workerGlobalTimeout        = 30 * time.Minute // < timeout-minutes: 35 du runner GitHub Actions (lot de 3 cibles séquentielles)
+	workerGlobalTimeout        = 35 * time.Minute // < timeout-minutes: 40 du runner GitHub Actions (lot de 5 cibles séquentielles)
 	minRemainingForNextTarget  = 4 * time.Minute  // Marge minimale restante avant d'entamer la cible suivante d'un lot
 	interTargetDelay           = 4 * time.Second  // Pause douce anti-RPM entre 2 cibles consécutives d'un même lot
 	httpTimeout                = 180 * time.Second
@@ -3574,7 +3574,7 @@ func main() {
 		log.Fatal("❌ VPS_API_URL et WORKER_WEBHOOK_SECRET sont obligatoires.")
 	}
 
-	// Timeout global (30 min < timeout-minutes: 35 du runner) afin de toujours
+	// Timeout global (35 min < timeout-minutes: 40 du runner) afin de toujours
 	// renvoyer /api/webhook proprement avant l'arrêt brutal par GitHub Actions.
 	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

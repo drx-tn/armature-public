@@ -10,11 +10,11 @@
 # ARCHITECTURE SÉQUENTIELLE ANTI-HTTP 429 ("worker-1") :
 #   - Ce workflow n'exécute volontairement qu'UN SEUL worker à la fois
 #     ("concurrency: group: armature-audit-worker", "cancel-in-progress: false")
-#     et traite jusqu'à 3 cibles séquentiellement par exécution ("MAX_TARGETS: 3",
-#     pause de 4 s entre cibles) afin d'exploiter pleinement les 1 100 appels
-#     Gemini gratuits quotidiens sans jamais déclencher de rafale HTTP 429, tout
-#     en amortissant par 3 le temps d'installation des outils (déclenchement par
-#     le Veilleur "watcher.go" toutes les 10 min + chaînage post-webhook).
+#     et traite jusqu'à 5 cibles séquentiellement par exécution ("MAX_TARGETS: 5",
+#     pause de 4 s entre cibles) avec cache natif Node.js 24 ("actions/cache@v5"
+#     pour Foundry, Semgrep, Slither et les 11 versions solc) afin de restaurer
+#     les outils en ~8 s et d'exploiter pleinement les 1 100 appels Gemini
+#     gratuits quotidiens sans jamais déclencher de rafale HTTP 429.
 #
 # OUTILS INSTALLÉS SUR LE RUNNER 4-VCPU (ISOLATION D'UID "SANDBOX_USER=nobody") :
 #   1. Go 1.27.4           : compile "audit-worker/audit_runner.go" (< 2s).
@@ -80,7 +80,7 @@ jobs:
   run-audit-worker:
     name: Worker Séquentiel (worker-1)
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 40
 
     steps:
       # ------------------------------------------------------------------------
@@ -92,7 +92,7 @@ jobs:
           fetch-depth: 1
 
       # ------------------------------------------------------------------------
-      # ÉTAPE 2 : INSTALLATION DE GO 1.27.4 & FOUNDRY (FORGE)
+      # ÉTAPE 2 : INSTALLATION DE GO 1.27.4 & FOUNDRY (AVEC CACHE actions/cache@v5)
       # ------------------------------------------------------------------------
       - name: Setup Go 1.27.4
         uses: actions/setup-go@v6
@@ -100,38 +100,65 @@ jobs:
           go-version: "1.27.4"
           cache: false
 
-      - name: Install Foundry (forge)
+      - name: Cache Foundry toolchain
+        id: cache-foundry
+        uses: actions/cache@v5
+        with:
+          path: ~/.foundry/bin
+          key: armature-foundry-v1-${{ runner.os }}
+
+      - name: Install Foundry (forge) on cache miss
+        if: steps.cache-foundry.outputs.cache-hit != 'true'
         uses: foundry-rs/foundry-toolchain@v1
         with:
           version: stable
 
       # ------------------------------------------------------------------------
-      # ÉTAPE 3 : INSTALLATION DES OUTILS D'ANALYSE STATIQUE (SEMGREP, SLITHER, SOLC)
+      # ÉTAPE 3 : OUTILS D'ANALYSE STATIQUE (SEMGREP, SLITHER, SOLC — CACHÉS)
       # ------------------------------------------------------------------------
       - name: Setup Python 3.12
+        id: setup-python
         uses: actions/setup-python@v6
         with:
           python-version: "3.12"
 
-      - name: Install Semgrep, Slither & multi-version solc
+      - name: Cache Semgrep, Slither & multi-version solc
+        id: cache-tools
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.armature-tools-venv
+            ~/.solc-select
+          key: armature-tools-v1-${{ runner.os }}-py${{ steps.setup-python.outputs.python-version }}
+
+      - name: Install Semgrep, Slither & multi-version solc on cache miss
+        if: steps.cache-tools.outputs.cache-hit != 'true'
         run: |
-          python3 -m pip install --quiet --upgrade pip
-          python3 -m pip install --quiet semgrep slither-analyzer solc-select
+          python3 -m venv "${HOME}/.armature-tools-venv"
+          "${HOME}/.armature-tools-venv/bin/pip" install --quiet --upgrade pip
+          "${HOME}/.armature-tools-venv/bin/pip" install --quiet semgrep slither-analyzer solc-select
 
           # Installation résiliente des versions Solidity courantes (0.8.19 à 0.8.30).
           # Le "|| true" garantit que le workflow n'échoue jamais si une version
           # mineure n'est pas disponible sur le miroir solc-select.
+          export PATH="${HOME}/.armature-tools-venv/bin:${PATH}"
           for ver in 0.8.19 0.8.20 0.8.21 0.8.23 0.8.24 0.8.25 0.8.26 0.8.27 0.8.28 0.8.29 0.8.30; do
             solc-select install "${ver}" >/dev/null 2>&1 || true
           done
           solc-select use 0.8.28 >/dev/null 2>&1 || solc-select use 0.8.24 >/dev/null 2>&1 || true
 
-          # Rend les binaires Foundry / Python / solc-select lisibles par "nobody"
-          # pour permettre l'isolation d'UID des outils exécutés sur du code tiers.
-          chmod a+rx "${HOME}" || true
-          chmod -R a+rX "${HOME}/.foundry" "${HOME}/.solc-select" "${GITHUB_WORKSPACE}/audit-worker" 2>/dev/null || true
+      - name: Export cached tool PATH, sandbox permissions & validate rules
+        run: |
+          echo "${HOME}/.foundry/bin" >> "${GITHUB_PATH}"
+          echo "${HOME}/.armature-tools-venv/bin" >> "${GITHUB_PATH}"
+          export PATH="${HOME}/.foundry/bin:${HOME}/.armature-tools-venv/bin:${PATH}"
 
-          echo "✅ Versions outils prêtes :"
+          # Rend les binaires Foundry / venv Python / solc-select lisibles par "nobody"
+          # sur chaque run (y compris après restauration du cache) pour l'isolation d'UID.
+          chmod a+rx "${HOME}" || true
+          chmod -R a+rX "${HOME}/.foundry" "${HOME}/.solc-select" "${HOME}/.armature-tools-venv" "${GITHUB_WORKSPACE}/audit-worker" 2>/dev/null || true
+
+          echo "✅ Versions outils prêtes (cache foundry=${{ steps.cache-foundry.outputs.cache-hit || 'false' }}, tools=${{ steps.cache-tools.outputs.cache-hit || 'false' }}) :"
           go version
           forge --version
           npm --version || true
@@ -152,7 +179,7 @@ jobs:
           ETHERSCAN_API_KEY: ${{ secrets.ETHERSCAN_API_KEY }}
           BATCH_UID: ${{ inputs.batch_uid || format('cron-{0}', github.run_id) }}
           WORKER_ID: "worker-1"
-          MAX_TARGETS: "3"
+          MAX_TARGETS: "5"
           SANDBOX_USER: "nobody"
           SEMGREP_RULES_PATH: "${{ github.workspace }}/audit-worker/semgrep-rules.yml"
         run: |
