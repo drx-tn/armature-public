@@ -87,7 +87,7 @@ jobs:
       # ÉTAPE 1 : RÉCUPÉRATION DU CODE DU WORKER PUBLIC
       # ------------------------------------------------------------------------
       - name: Checkout armature-public
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           fetch-depth: 1
 
@@ -95,7 +95,7 @@ jobs:
       # ÉTAPE 2 : INSTALLATION DE GO 1.27.4 & FOUNDRY (FORGE)
       # ------------------------------------------------------------------------
       - name: Setup Go 1.27.4
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v6
         with:
           go-version: "1.27.4"
           cache: false
@@ -109,7 +109,7 @@ jobs:
       # ÉTAPE 3 : INSTALLATION DES OUTILS D'ANALYSE STATIQUE (SEMGREP, SLITHER, SOLC)
       # ------------------------------------------------------------------------
       - name: Setup Python 3.12
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: "3.12"
 
