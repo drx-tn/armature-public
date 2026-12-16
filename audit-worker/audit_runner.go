@@ -108,7 +108,7 @@ const (
 	maxStaticBudgetChars       = 22000  // Plafond pour les signaux Semgrep/Slither/Foundry 5000 runs
 	maxCodeSnippetBytes        = 5500   // Plafond d'extrait Solidity enrichi (état + structs + modificateurs + fonction)
 	maxSnippetHeaderBytes      = 1800   // Part réservée à l'en-tête du contrat (variables d'état, structs & modificateurs)
-	multiPassPriorityThreshold = 95     // Seuil d'activation auto de l'audit Multi-Passes (concours/diffs = 100, upgrades = 100, prioritaires >= 95)
+	multiPassPriorityThreshold = 95     // Seuil d'élévation de la réflexion Passe 2 de MEDIUM à HIGH (concours/diffs/upgrades = 100, prioritaires >= 95)
 	foundryInvariantFuzzRuns   = "5000" // Nombre d'itérations de fuzzing Foundry gratuites sur GitHub Actions 4-vCPU
 	maxWebhookErrorChars       = 2000   // Plafond UTF-8 sûr pour le champ error_message envoyé au VPS-1
 	workerGlobalTimeout        = 35 * time.Minute // < timeout-minutes: 40 du runner GitHub Actions (lot de 5 cibles séquentielles)
@@ -1550,6 +1550,27 @@ func buildModelChain(primary string, fallbacks []string) []string {
 		add(f)
 	}
 	return out
+}
+
+// rotateHeavyModelChain construit la chaîne de modèles pour la Passe 2 en
+// plaçant en tête les 4 modèles lourds ("heavyModels") avec une rotation
+// déterministe selon "targetID" (répartit équitablement les 4 quotas de 20 RPD /
+// 5 RPM / 250K TPM), suivis des modèles rapides "fallbackModels" (flash-lite)
+// en filet de sécurité automatique si les 80 RPD lourds sont saturés.
+func rotateHeavyModelChain(heavyModels, fallbackModels []string, targetID int64) []string {
+	if len(heavyModels) == 0 {
+		return buildModelChain("", fallbackModels)
+	}
+	n := len(heavyModels)
+	offset := int(targetID % int64(n))
+	if offset < 0 {
+		offset += n
+	}
+	rotated := make([]string, 0, n+len(fallbackModels))
+	rotated = append(rotated, heavyModels[offset:]...)
+	rotated = append(rotated, heavyModels[:offset]...)
+	rotated = append(rotated, fallbackModels...)
+	return buildModelChain(rotated[0], rotated[1:])
 }
 
 // detectMatchingSolcVersion détecte la version Solidity dominante du workspace
@@ -3402,9 +3423,11 @@ func loadWorkerConfig() WorkerConfig {
 //  2. Préparation de la sandbox "nobody" (workspace + HOME temporaire).
 //  3. Analyses statiques & fuzzing (Semgrep 22 règles, Slither détecteurs +
 //     printers contract-summary/call-graph, Foundry 5 000 runs existants + IA).
-//  4. Détection des contrats cœur (Vault, Pool, Router, Strategy...) & bypass
-//     direct vers le pool de 4 modèles lourds sur cibles haute valeur (score 100 / gros diff).
-//  5. Audit Multi-Passes Gemini (Passe 1 Invariants + Passe 2 Chasse profonde).
+//  4. Détection des contrats cœur (Vault, Pool, Router, Strategy...) promus en
+//     Rang 0 + routage Heavy-First de la Passe 2 sur les 4 modèles lourds en
+//     rotation (repli auto flash-lite si les 80 RPD lourds sont épuisés).
+//  5. Audit Multi-Passes systématique (Passe 1 Invariants sur flash-lite +
+//     Passe 2 Chasse profonde sur le pool lourd en rotation).
 //  6. Extraction de l'extrait verbatim enrichi (5,5 Ko incluant structs complets).
 func auditSingleTarget(ctx context.Context, client *http.Client, cfg WorkerConfig, workerModels, heavyModels []string, t BatchTargetItem) WebhookPayload {
 	payload := WebhookPayload{
@@ -3470,20 +3493,22 @@ func auditSingleTarget(ctx context.Context, client *http.Client, cfg WorkerConfi
 	existingFuzzSig := runFoundryInvariantFuzzing(ctx, workspace, cfg.SandboxUser, sandboxHome, detectedSolc)
 
 	// Identification des contrats cœur manipulant directement les fonds (Vault, Pool, Router, Strategy...)
+	// et promotion systématique en Rang 0 pour ne jamais les tronquer.
 	coreContracts := extractCoreContractPaths(workspace, t.ScopePaths, slitherArchMap)
-	isHighValue := t.PriorityScore >= 100 || len(gitDiff) >= 1500
-	usedCoreBypass := false
+	for _, cp := range coreContracts {
+		priorityFiles[normalizeRelPath(cp)] = true
+	}
+
+	// Routage Heavy-First par défaut en Passe 2 : les 4 modèles lourds tournent
+	// en rotation selon target_id (80 RPD / 4 buckets distincts de 250K TPM),
+	// avec repli automatique transparent sur flash-lite (1 020 RPD) si saturés.
+	usedHeavyPool := false
 	pass2Models := workerModels
-	if isHighValue && len(coreContracts) > 0 {
-		for _, cp := range coreContracts {
-			priorityFiles[normalizeRelPath(cp)] = true
-		}
-		if len(heavyModels) > 0 {
-			usedCoreBypass = true
-			pass2Models = buildModelChain(heavyModels[0], append(heavyModels[1:], workerModels...))
-			log.Printf("🚀 [BYPASS COEUR] Cible #%d haute valeur (%d contrats cœur) : routage Passe 2 prioritaire sur pool lourd (%s).",
-				t.TargetID, len(coreContracts), strings.Join(heavyModels, ","))
-		}
+	if len(heavyModels) > 0 {
+		usedHeavyPool = true
+		pass2Models = rotateHeavyModelChain(heavyModels, workerModels, t.TargetID)
+		log.Printf("🚀 [POOL LOURD] Cible #%d (%d contrat(s) cœur) : Passe 2 sur %s (repli auto flash-lite).",
+			t.TargetID, len(coreContracts), pass2Models[0])
 	}
 
 	docsContext := collectProtocolDocsContext(workspace)
@@ -3527,31 +3552,24 @@ func auditSingleTarget(ctx context.Context, client *http.Client, cfg WorkerConfi
 	signals.WriteString(semgrepSig)
 	signals.WriteString(slitherSig)
 
-	// Audit Multi-Passes : sur les cibles prioritaires (>= 95, CodeHawks = 100,
-	// nouveaux commits/upgrades = 100) ou avec un diff Git, on exécute d'abord la
-	// Passe 1 (carte d'invariants & flux cross-contract).
-	invariantMap := ""
-	if t.PriorityScore >= multiPassPriorityThreshold || strings.TrimSpace(gitDiff) != "" {
-		var (
-			pass1Calls     int
-			quotaExhausted bool
-		)
-		invariantMap, pass1Calls, quotaExhausted = callGeminiInvariantPass(
-			ctx, client, cfg.GeminiAPIKey, auxWorkerModels, cfg.ThinkingLevel, t, docsContext, slitherArchMap, solidityBundle,
-		)
-		totalCallsUsed += pass1Calls
-		if quotaExhausted {
-			payload.GeminiCallsUsed = totalCallsUsed
-			payload.Status = "error"
-			payload.QuotaExhausted = true
-			payload.ErrorMessage = truncateStr(errGeminiQuotaExhausted.Error()+" (HTTP 429 en Passe 1)", maxWebhookErrorChars)
-			return payload
-		}
+	// Audit Multi-Passes systématique : la Passe 1 (carte d'invariants & flux
+	// cross-contract) tourne sur flash-lite (1 020 RPD, bucket 250K TPM séparé)
+	// pour préparer le contexte structuré avant la Passe 2 sur le pool lourd.
+	invariantMap, pass1Calls, pass1QuotaExhausted := callGeminiInvariantPass(
+		ctx, client, cfg.GeminiAPIKey, auxWorkerModels, cfg.ThinkingLevel, t, docsContext, slitherArchMap, solidityBundle,
+	)
+	totalCallsUsed += pass1Calls
+	if pass1QuotaExhausted {
+		payload.GeminiCallsUsed = totalCallsUsed
+		payload.Status = "error"
+		payload.QuotaExhausted = true
+		payload.ErrorMessage = truncateStr(errGeminiQuotaExhausted.Error()+" (HTTP 429 en Passe 1)", maxWebhookErrorChars)
+		return payload
 	}
 
 	findings, pass2Calls, errAudit := callGeminiAudit(
 		ctx, client, cfg.GeminiAPIKey, pass2Models, cfg.ThinkingLevel, t,
-		docsContext, slitherArchMap, invariantMap, signals.String(), gitDiff, solidityBundle, usedCoreBypass,
+		docsContext, slitherArchMap, invariantMap, signals.String(), gitDiff, solidityBundle, usedHeavyPool,
 	)
 	totalCallsUsed += pass2Calls
 	payload.GeminiCallsUsed = totalCallsUsed

@@ -38,12 +38,11 @@
 #                            multi-versions solc (0.8.19 à 0.8.30 + install à la
 #                            demande) avec détection monorepo foundry.toml.
 #                            (Aderyn est définitivement retiré — archivé nov. 2026.)
-#   5. Audit Multi-Modèles : Workers rapides "gemini-3.5-flash-lite" -> fallbacks
-#                            "gemini-3.1-flash-lite" / "gemini-2.5-flash-lite"
-#                            (1 020 appels/jour gratuits, split 500K TPM),
-#                            + bypass direct vers le pool de 4 modèles lourds sur
-#                            les contrats cœur (Vault, Pool, Router, Strategy...)
-#                            des cibles à haute valeur (CodeHawks Jour 1 / diffs).
+#   5. Audit Multi-Modèles : FUZZ-GEN + Passe 1 (carte d'invariants) sur les
+#                            modèles rapides flash-lite (1 020 RPD, split 500K
+#                            TPM) ; Passe 2 (chasse profonde) en mode Heavy-First
+#                            sur le pool de 4 modèles lourds en rotation par
+#                            cible (80 RPD) avec repli auto sur flash-lite.
 #
 # SECRETS REQUIS DANS "armature-public" (Settings -> Secrets -> Actions) :
 #   - VPS_API_URL           : ex. https://armature.drx.tn

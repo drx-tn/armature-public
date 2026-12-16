@@ -360,3 +360,24 @@ func TestHasForgeStdAvailable(t *testing.T) {
 		t.Fatal("custom remappings.txt forge-std/= mapping must be detected")
 	}
 }
+
+// TestRotateHeavyModelChain vérifie que la rotation du pool lourd selon
+// target_id répartit équitablement les 4 modèles lourds en tête de chaîne tout
+// en conservant les modèles flash-lite en repli automatique dédupliqué.
+func TestRotateHeavyModelChain(t *testing.T) {
+	heavy := []string{"gemini-3.6-flash", "gemini-3.8-flash", "gemini-4-hydrogen", "gemini-3-flash-preview"}
+	lite := []string{"gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-2.5-flash-lite"}
+
+	got0 := rotateHeavyModelChain(heavy, lite, 4)
+	if len(got0) != 7 || got0[0] != "gemini-3.6-flash" || got0[4] != "gemini-3.5-flash-lite" {
+		t.Fatalf("unexpected rotation for targetID=4: %v", got0)
+	}
+	got2 := rotateHeavyModelChain(heavy, lite, 6)
+	if len(got2) != 7 || got2[0] != "gemini-4-hydrogen" || got2[1] != "gemini-3-flash-preview" || got2[2] != "gemini-3.6-flash" || got2[4] != "gemini-3.5-flash-lite" {
+		t.Fatalf("unexpected rotation for targetID=6: %v", got2)
+	}
+	gotEmpty := rotateHeavyModelChain(nil, lite, 10)
+	if len(gotEmpty) != 3 || gotEmpty[0] != "gemini-3.5-flash-lite" {
+		t.Fatalf("expected fallback to lite when heavy empty, got %v", gotEmpty)
+	}
+}
